@@ -56,21 +56,23 @@ The script accepts four parameters similar to the UI
 | -NetworkTracing | set this switch to enable network tracing; this only works if -Tracing is provided |
 | -PerfTracing | set this switch to enable performance counter collection; this only works if -Tracing is provided |
 | -LDAPTracing | set this switch to enable LDAP debug tracing; this only works if -Tracing is provided and when executed on ADFS Servers|
-| -WAPTracing | set this switch to enable LDAP debug tracing; this only works if -Tracing is provided and when executed on WAP Servers|
+| -WAPTracing | set this switch to enable WAP debug tracing; this only works if -Tracing is provided and when executed on WAP Servers|
 | -AcceptEula | By setting this switch you can skip the EULA acceptance in the interactive form. <br> This is particular useful when running the script from console as part of a runbook or similar automation. <br> If this switch is not set, the script will prompt for EULA acceptance even if other parameters are provided. |
 
 During runtime and in particular the trace scenario the script will begin pulling initial static data.
 It will Pause the execution to give you the time to configure the other servers, if tracing on multiple machines is required.
 
-Once all servers are prepared for tracing you can resume tracing on each of the servers by following the onscreen instructions by pressing the Key combination CTRL+Y
-or should you run the script in Powershell ISE a Dialog popup should occur. Click OK here.
+Once all servers are prepared for tracing you can resume tracing on each of the servers by following the onscreen instructions by pressing the Key combination CTRL+Y.
+
+>[!NOTE]
+>PowerShell ISE is not supported; the script stops with a message when started from ISE. Run it from an elevated PowerShell console (powershell.exe) or from VS Code.
 
 The script will then display another message to inform you that the data collection/tracing is running.  
 At this time perform the steps to REPRODUCE THE ISSUE you want to capture.
 >[!TIP]
 >Try to reproduce the issue as fast you can to keep the size of the data as small as possible.
 
-Once the problem has been reproduced you can stop the collection by pressing CTRL+Y (console) or by clicking OK (ISE)
+Once the problem has been reproduced you can stop the collection by pressing CTRL+Y
 
 At this point it will take some time collect the remaining data and to compile the debug traces (if Tracing was enabled).  
 So **please be patient** and do not abort the script through Task Manager  
@@ -111,7 +113,7 @@ When the scripts finished, you can upload the compressed file to the workspace p
 | Hostname-Microsoft.IdentityServer.ServiceHost.Exe.Config | ADFS Service Configuration file |
 | Hostname-sysinfo.txt | contains base informations about the system  |
 | Hostname-netsh-dnsclient-show-state.txt | informations about DNSSEC and DirectAccess configuration  |
-| Hostname-DNSClient-Cache.txt | DNS CLient cache entries for DNS resolved resource |
+| Hostname-DNSClient-Cache.txt | DNS Client cache entries for DNS resolved resource.<br>Runtime Tracing: the script clears the DNS client cache before tracing starts, so this file only contains entries resolved during the trace.<br>Configuration Only: the existing cache is exported unchanged. |
 | Hostname-netsh-http-show-cacheparam.txt | contains http configuration for caching |
 | Hostname-netsh-http-show-cachestate.txt | contains http caching status |
 | Hostname-netsh-http-show-iplisten.txt | contains http ip listeners if configured  |
@@ -161,7 +163,7 @@ When the scripts finished, you can upload the compressed file to the workspace p
 | Get-AdfsDeviceRegistrationUpnSuffix.txt | contains lists of registered Device Registration Domain Suffixes identically to Get-AdfsRegistrationHosts  |
 | Get-AdfsDirectoryProperties.txt | a list of discovered UPN Suffixes/Netbios Names allowed to authenticate (with 2019+) |
 | Get-AdfsEndpoint.txt | a list of ADFS endpoints enabled/disabled |
-| Get-AdfsFarmInformation.txt | a list of all ADFS Farmnodes in a 2016/2019 Farm deployment |
+| Get-AdfsFarmInformation.txt | a list of all ADFS Farmnodes (Windows Server 2016 and later) |
 | Get-AdfsGlobalAuthenticationPolicy.txt | Authentication Handler configuration in ADFS |
 | Get-AdfsGlobalWebContent.txt | contains informations about the common ADFS Web customization settings |
 | Get-AdfsLocalClaimsProviderTrust.txt | a list of local claims provider (AD builtin and LDAP claims provider) |
@@ -192,5 +194,5 @@ When the scripts finished, you can upload the compressed file to the workspace p
 | Get-WebApplicationProxySslCertificate.txt | binding information for the SSL certificate for federation server proxy |
 | Get-WebApplicationProxyAdfsTimeSkew.txt | the script attempts to call the backend ADFS for testing on potential timeskews |
 | HOSTNAME-Microsoft.IdentityServer.ProxyService.exe.config | Proxy Service Configuration file |
-| transscript_output.txt | diagnostics/telemetry about the execution of the script |
+| transcript_output.txt | diagnostics/telemetry about the execution of the script |
 | Wid \ error<int>.log | WID error logs (only collected if WID Deployments and if the cummulative size of the files is <=10mb) |

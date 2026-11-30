@@ -57,11 +57,14 @@ Zip ファイルダウンロードするには、緑色の「code」ボタンを
 
 事象の再現中に実行する場合、特にトレースを取得するシナリオの場合は、スクリプトは最初に静的データの収集を開始します。複数のマシンでトレースが必要な場合、他のサーバーでも設定に時間をかけられるようスクリプトは一旦動作を停止します。
 
-すべてのサーバーが準備できたら、画面の指示に従って CTRL+Y を押すか、PowerShell ISE では OK をクリックしてトレースを再開します。その後、データ収集/トレースが実行中であることを示すメッセージが表示されます。この時点で、キャプチャしたい問題を再現ください。  
+すべてのサーバーが準備できたら、画面の指示に従って CTRL+Y を押してトレースを再開します。その後、データ収集/トレースが実行中であることを示すメッセージが表示されます。この時点で、キャプチャしたい問題を再現ください。  
 >[!TIP]
 > データのサイズを最小限にするため、できるだけ素早く問題を再現ください。
 
-問題を再現したら、CTRL+Y (コンソールの場合) または OK (ISE の場合) で収集を停止します。残りのデータ収集とデバッグ トレースのコンパイルには時間がかかる場合があります。**時間がかかっていても中断せず、しばらくお待ちください。**
+問題を再現したら、CTRL+Y で収集を停止します。
+
+>[!NOTE]
+>PowerShell ISE はサポートされていません。ISE から起動した場合、スクリプトはメッセージを表示して終了します。管理者として起動した PowerShell コンソール (powershell.exe) または VS Code から実行してください。残りのデータ収集とデバッグ トレースのコンパイルには時間がかかる場合があります。**時間がかかっていても中断せず、しばらくお待ちください。**
 
 スクリプトが終了したら、サポート エンジニアにより提供されたワークスペース (DTM) に圧縮したファイルをアップロードください。
 
@@ -95,7 +98,7 @@ Zip ファイルダウンロードするには、緑色の「code」ボタンを
 | Hostname-Microsoft.IdentityServer.ServiceHost.Exe.Config | AD FS サービスの構成ファイル |
 | Hostname-sysinfo.txt | システムに関する基本情報 |
 | Hostname-netsh-dnsclient-show-state.txt | DNSSEC および DirectAccess の構成情報 |
-| Hostname-DNSClient-Cache.txt | DNS クライアントのキャッシュ エントリ |
+| Hostname-DNSClient-Cache.txt | DNS クライアントのキャッシュ エントリ<br>ランタイム トレース: トレース開始前にスクリプトが DNS クライアント キャッシュをクリアするため、このファイルにはトレース中に名前解決されたエントリのみが含まれます。<br>ADFS 構成のみ: 既存のキャッシュをそのままエクスポートします。 |
 | Hostname-netsh-http-show-cacheparam.txt | HTTP のキャッシュ構成 |
 | Hostname-netsh-http-show-cachestate.txt | HTTP のキャッシュ状態 |
 | Hostname-netsh-http-show-iplisten.txt | HTTP IP のリスナー構成 |
@@ -176,5 +179,5 @@ Zip ファイルダウンロードするには、緑色の「code」ボタンを
 | Get-WebApplicationProxySslCertificate.txt | フェデレーション サーバー プロキシ用の SSL 証明書のバインディング情報 |
 | Get-WebApplicationProxyAdfsTimeSkew.txt | バックエンドの AD FS への呼び出しを行った際に生じた時間差の確認結果 |
 | HOSTNAME-Microsoft.IdentityServer.ProxyService.exe.config | プロキシ サービスの構成ファイル |
-| transscript_output.txt | スクリプト実行に関する診断/テレメトリ情報 |
+| transcript_output.txt | スクリプト実行に関する診断/テレメトリ情報 |
 | Wid \ error<int>.log | WID エラーログ (WID 展開時のみ収集、ファイルの累積サイズが 10MB 以下の場合) |

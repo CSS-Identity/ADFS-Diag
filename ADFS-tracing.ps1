@@ -1,14 +1,93 @@
 ﻿############################################################################################################
 # ADFS troubleshooting - Data Collection
 # Supported OS versions: Windows Server 2012 to Server 2025
-# Supported role: ADFS on 2012 to 2022, ADFS proxy server (2012) and Web Application Proxy (2012 R2 to 2022)
+# Supported role: ADFS on 2012 to 2025, ADFS proxy server (2012) and Web Application Proxy (2012 R2 to 2025)
+#
+# ENCODING: save this file as UTF-8 WITH BOM. Windows PowerShell 5.1 reads files without a BOM as ANSI,
+#           which corrupts the Japanese, Chinese and Arabic UI texts (and can break parsing).
 ############################################################################################################
 
+<#
+.SYNOPSIS
+    Collects diagnostic data from AD FS and Web Application Proxy (WAP) servers for Microsoft Support.
+
+.DESCRIPTION
+    Collects AD FS / WAP configuration, related Windows settings, event logs and, optionally,
+    runtime traces (http.sys, schannel, Kerberos/NTLM, AD FS and DRS debug logs, network,
+    performance counters, LDAP or WAP traces).
+
+    Without -Path the script opens an interactive dialog and ignores the other switches.
+    With -Path it runs from the console:
+      - without -Tracing it collects configuration only;
+      - with -Tracing it pauses after preparation, starts tracing on CTRL+Y,
+        and stops tracing on the second CTRL+Y. PowerShell ISE is not supported.
+
+    At the end the data is compressed into a single .zip file in the destination folder.
+    The collected data may contain personally identifiable information (PII), such as
+    IP addresses, computer names and user names. Use a secure file transfer when sharing it.
+
+    Requires administrative rights and a Windows Server OS.
+
+.PARAMETER Path
+    Destination folder for the collected data: local (C:\folder), UNC (\\server\share)
+    or relative (.\folder). Created if it does not exist. Expect 4-10 GB of free space
+    when tracing. If omitted, the interactive dialog is shown.
+
+.PARAMETER Tracing
+    Runtime tracing scenario. If omitted, only configuration data is collected and the
+    other trace switches are ignored.
+
+.PARAMETER NetworkTracing
+    Adds a network trace (netsh). Requires -Tracing.
+
+.PARAMETER LDAPTracing
+    Adds LDAP client debug tracing. Requires -Tracing. AD FS servers only.
+    May cause a service restart.
+
+.PARAMETER WAPTracing
+    Adds Web Application Proxy debug tracing. Requires -Tracing. WAP servers only.
+
+.PARAMETER PerfTracing
+    Adds performance counter collection for the duration of the trace. Requires -Tracing.
+
+.PARAMETER AcceptEula
+    Accepts the EULA without showing the license dialog (for automation/runbooks).
+    The acceptance is stored in HKCU:\Software\Microsoft\CESDiagnosticTools.
+
+.EXAMPLE
+    .\ADFS-tracing.ps1
+
+    Opens the interactive dialog.
+
+.EXAMPLE
+    .\ADFS-tracing.ps1 -Path C:\tracing
+
+    Collects configuration data only (no runtime traces) to C:\tracing.
+
+.EXAMPLE
+    .\ADFS-tracing.ps1 -Path C:\tracing -Tracing -NetworkTracing
+
+    Runtime tracing including a network trace. Press CTRL+Y to start and again to stop.
+
+.EXAMPLE
+    .\ADFS-tracing.ps1 -Path \\fileserver\traces -Tracing -NetworkTracing -PerfTracing -AcceptEula
+
+    Runtime tracing with network trace and performance counters to a UNC path,
+    skipping the EULA dialog.
+
+.NOTES
+    Output: <COMPUTERNAME>_ADFS_traces_<yyyy-MM-dd_HH-mm>.zip in the destination folder.
+
+.LINK
+    https://github.com/CSS-Identity/ADFS-Diag
+#>
+[CmdletBinding()]
 param (
     [Parameter(Mandatory=$false)]
     [ValidateScript({
         if ([string]::IsNullOrEmpty($_)) { return $true }
-        $pattern = '^(?:[a-zA-Z]:\\|\\\\[\d\D]|\.{1,2}\\)([^<>:"\\|?*]+\\)*[^<>:"\\|?*]*$'
+        # keep in sync with Test-PathFormat (script functions are not available during parameter binding)
+        $pattern = '^(?:[a-zA-Z]:\\|\\\\[^<>:"/\\|?*]+\\[^<>:"/\\|?*]+(?:\\|$)|\.{1,2}\\)([^<>:"\\|?*]+\\)*[^<>:"\\|?*]*$'
         if ($_ -notmatch $pattern) {
             throw "The path '$_' is not a valid filesystem path. Use a local (C:\folder), UNC (\\server\share), or relative (.\folder) path."
         }
@@ -37,13 +116,229 @@ param (
 
 
 ##########################################################################
-#region Assembly Depencies
+#region Assembly Dependencies
 Add-Type -AssemblyName System.ServiceProcess
-#Add-Type -AssemblyName System.Windows.Forms  #deprecated in favor of WPF-based UI components, remove with future release
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
+Add-Type -AssemblyName System.DirectoryServices.Protocols
+
+#TypeDefinition for interop with native APIs
+Add-Type -TypeDefinition @"
+    using System;
+    using System.Text.RegularExpressions;
+    using System.Runtime.InteropServices;
+
+    public enum AccessType
+    {
+        DefaultProxy = 0,
+        NoProxy = 1,
+        NamedProxy = 3,
+        AutomaticProxy = 4
+    }
+
+    // Managed result types (plain data, not marshalled)
+    public struct WINHTTP_PROXY_INFO
+    {
+        public AccessType AccessType;
+        public string Proxy;
+        public string Bypass;
+    }
+
+    public struct WinhttpCurrentUserIeProxyConfig
+    {
+        public bool AutoDetect;
+        public string AutoConfigUrl;
+        public string Proxy;
+        public string ProxyBypass;
+    }
+
+    public class WinHttp
+    {
+        // WinHTTP allocates the returned strings and documents that the caller must release them with GlobalFree.
+        // Marshalling them as string would let .NET release them with CoTaskMemFree (wrong allocator), so the
+        // native structs use IntPtr: the text is copied with PtrToStringUni and the memory released with GlobalFree.
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NATIVE_PROXY_INFO
+        {
+            public AccessType AccessType;
+            public IntPtr Proxy;
+            public IntPtr Bypass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NATIVE_IE_PROXY_CONFIG
+        {
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool AutoDetect;
+            public IntPtr AutoConfigUrl;
+            public IntPtr Proxy;
+            public IntPtr ProxyBypass;
+        }
+
+        [DllImport("winhttp.dll", SetLastError = true)]
+        private static extern bool WinHttpGetDefaultProxyConfiguration(ref NATIVE_PROXY_INFO config);
+        [DllImport("winhttp.dll", SetLastError = true)]
+        private static extern bool WinHttpGetIEProxyConfigForCurrentUser(ref NATIVE_IE_PROXY_CONFIG config);
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GlobalFree(IntPtr hMem);
+
+        private static string ReadString(IntPtr p) { return p == IntPtr.Zero ? null : Marshal.PtrToStringUni(p); }
+        private static void FreeString(IntPtr p)   { if (p != IntPtr.Zero) { GlobalFree(p); } }
+
+        // System (WinHTTP) proxy, as configured with 'netsh winhttp set proxy'
+        public static WINHTTP_PROXY_INFO GetDefaultProxyConfiguration()
+        {
+            NATIVE_PROXY_INFO native = new NATIVE_PROXY_INFO();
+            WINHTTP_PROXY_INFO result = new WINHTTP_PROXY_INFO();
+            try
+            {
+                if (WinHttpGetDefaultProxyConfiguration(ref native))
+                {
+                    result.AccessType = native.AccessType;
+                    result.Proxy      = ReadString(native.Proxy);
+                    result.Bypass     = ReadString(native.Bypass);
+                }
+            }
+            finally
+            {
+                FreeString(native.Proxy);
+                FreeString(native.Bypass);
+            }
+            return result;
+        }
+
+        // User proxy (Internet Options / Settings > Proxy) of the account running the script
+        public static WinhttpCurrentUserIeProxyConfig GetIEProxyConfigForCurrentUser()
+        {
+            NATIVE_IE_PROXY_CONFIG native = new NATIVE_IE_PROXY_CONFIG();
+            WinhttpCurrentUserIeProxyConfig result = new WinhttpCurrentUserIeProxyConfig();
+            try
+            {
+                if (WinHttpGetIEProxyConfigForCurrentUser(ref native))
+                {
+                    result.AutoDetect    = native.AutoDetect;
+                    result.AutoConfigUrl = ReadString(native.AutoConfigUrl);
+                    result.Proxy         = ReadString(native.Proxy);
+                    result.ProxyBypass   = ReadString(native.ProxyBypass);
+                }
+            }
+            finally
+            {
+                FreeString(native.AutoConfigUrl);
+                FreeString(native.Proxy);
+                FreeString(native.ProxyBypass);
+            }
+            return result;
+        }
+    }
+    [Flags]
+    public enum EncTypes
+    {
+        NULL_DEFAULTS_TO_RC4_HMAC = 0x0,
+        DES_CBC_CRC = 0x01,
+        DES_CBC_MD5 = 0x02,
+        RC4_HMAC = 0x04,
+        AES128_CTS_HMAC_SHA1_96 = 0x08,
+        AES256_CTS_HMAC_SHA1_96 = 0x10,
+        AES256_CTS_HMAC_SHA1_96_SK = 0x20,  // AES session key (e.g. 0x38 = AES + AES-SK, 0x24 = RC4 + AES-SK)
+        FAST_Supported = 0x10000,
+        CompoundIdentity = 0x20000,
+        Claims_Supported = 0x40000,
+        Sid_Compression_Disabled = 0x80000
+    }
+
+    public class KrbEnum
+    {
+        public static string[] EnumerateKrb(int encType)
+        {
+        EncTypes  type = (EncTypes)encType;
+        string[] result = type.ToString().Split(new[] { ", " }, StringSplitOptions.RemoveEmptyEntries);
+        return result;
+        }
+    }
+
+    public class ServiceConfigHelper
+    {
+  
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    public struct QUERY_SERVICE_CONFIG
+    {
+        public int dwServiceType;
+        public int dwStartType;
+        public int dwErrorControl;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string lpBinaryPathName;
+        public int dwTagId;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string lpLoadOrderGroup;
+        public int dwDependencies;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string lpServiceStartName; // This is the service account name
+        public IntPtr lpDisplayName;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    public static extern IntPtr OpenSCManager(string lpMachineName, string lpDatabaseName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    public static extern IntPtr OpenService(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool CloseServiceHandle(IntPtr hSCObject);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    public static extern bool QueryServiceConfig(IntPtr hService, IntPtr lpServiceConfig, int cbBufSize, out int pcbBytesNeeded);
+
+    // Least privilege: CONNECT is enough to open a service; the account is read via the service handle (SERVICE_QUERY_CONFIG)
+    const uint SC_MANAGER_CONNECT = 0x0001;
+    const uint SERVICE_QUERY_CONFIG = 0x0001;
+
+    // Method to get the service account name
+    public static string GetServiceAccount(string serviceName)
+    {
+        IntPtr scmHandle = IntPtr.Zero;
+        IntPtr serviceHandle = IntPtr.Zero;
+        IntPtr queryConfigBuffer = IntPtr.Zero;
+        try
+        {
+            scmHandle = OpenSCManager(null, null, SC_MANAGER_CONNECT);
+            if (scmHandle == IntPtr.Zero)
+            {
+                return "OpenSCManager_failed";
+            }
+
+            serviceHandle = OpenService(scmHandle, serviceName, SERVICE_QUERY_CONFIG);
+            if (serviceHandle == IntPtr.Zero)
+            {
+                return "OpenService_failed";
+            }
+
+            int bytesNeeded = 0;
+            QueryServiceConfig(serviceHandle, IntPtr.Zero, 0, out bytesNeeded); // Find out how much memory is needed
+
+            queryConfigBuffer = Marshal.AllocHGlobal(bytesNeeded);
+            if (!QueryServiceConfig(serviceHandle, queryConfigBuffer, bytesNeeded, out bytesNeeded))
+            {
+                return "QueryServiceConfig_failed";
+            }
+
+            QUERY_SERVICE_CONFIG qsc = (QUERY_SERVICE_CONFIG)Marshal.PtrToStructure(queryConfigBuffer, typeof(QUERY_SERVICE_CONFIG));
+            return qsc.lpServiceStartName;
+        }
+        finally
+        {
+            // always release buffer and handles, also when an exception occurs
+            if (queryConfigBuffer != IntPtr.Zero) { Marshal.FreeHGlobal(queryConfigBuffer); }
+            if (serviceHandle != IntPtr.Zero)     { CloseServiceHandle(serviceHandle); }
+            if (scmHandle != IntPtr.Zero)         { CloseServiceHandle(scmHandle); }
+        }
+    }
+    }
+"@
+#endregion Assembly Dependencies
+##########################################################################
 
 #region Parameters
 [Version]$WinVer = [System.Environment]::OSVersion.Version
@@ -67,8 +362,14 @@ $setvaltype2 = [Microsoft.Win32.RegistryValueKind]::DWord
 $setvalue2 = 0x061A8000
 
 # Store the original values to revert the config after collection
-$orgdbflag = (get-itemproperty -PATH "HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters").$setDBFlag
-$orgNLMaxLogSize = (get-itemproperty -PATH "HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters").$setNLMaxLogSize
+# Netlogon Parameters key (relative to HKLM). The original values (existence, data and type)
+# are captured in Enable-NetlogonDebug right before they are changed, and restored in Disable-NetlogonDebug.
+$NetlogonParamsKey = 'SYSTEM\CurrentControlSet\Services\Netlogon\Parameters'
+$NetlogonOriginal  = @{}
+
+# Event log configuration (IsEnabled, MaximumSizeInBytes, ProviderLevel) before the run, per log name.
+# Captured by Enable-DebugEventLog right before a log is changed, restored by Disable-DebugEventLog.
+$EventLogOriginal  = @{}
 
 #ETW Trace providers for SSL,kerberos,ntlm,http.sys
 $LogmanOn = 'logman.exe create trace "schannel" -ow -o .\schannel.etl -p {37D2C3CD-C5D4-4587-8531-4696C44244C8} 0xffffffffffffffff 0xff -nb 16 16 -bs 1024 -mode Circular -f bincirc -max 1024 -ets',`
@@ -155,7 +456,7 @@ $fxversions = @{
         ".NET Framework 4.5.1 (Windows other)"  = 378758
         ".NET Framework 4.5.2 (all OS)"         = 379893
         ".NET Framework 4.6 (Win 10)"           = 393295
-        ".NET Framework 4.6	(other OS)"         = 393297
+        ".NET Framework 4.6 (other OS)"         = 393297
         ".NET Framework 4.6.1 (Win 10 1511)"    = 394254
         ".NET Framework 4.6.1 (all OS)"         = 394271
         ".NET Framework 4.6.2 (RS1/2016)"       = 394802
@@ -171,150 +472,9 @@ $fxversions = @{
         ".NET Framework 4.8 (Win 11/Server22)"  = 528449
         ".NET Framework 4.8 (other OS)"         = 528049
         ".NET Framework 4.8.1 (Win11 2022)"     = 533320
-        ".NET Framework 4.8.1 (other OS) "      = 533325
+        ".NET Framework 4.8.1 (other OS)"       = 533325
 }
 
-#TypeDefinition for interop with native APIs
-Add-Type -TypeDefinition @"
-    using System;
-    using System.Text.RegularExpressions;
-    using System.Runtime.InteropServices;
-
-    public enum AccessType
-    {
-        DefaultProxy = 0,
-        NoProxy = 1,
-        NamedProxy = 3,
-        AutomaticProxy = 4
-    }
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    public struct WINHTTP_PROXY_INFO
-    {
-        public AccessType AccessType;
-        public string Proxy;
-        public string Bypass;
-    }
-
-    public struct WinhttpCurrentUserIeProxyConfig
-    {
-        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
-        public bool AutoDetect;
-        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)]
-        public string AutoConfigUrl;
-        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)]
-        public string Proxy;
-        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)]
-        public string ProxyBypass;
-    }
-
-    public class WinHttp
-    {
-        [DllImport("winhttp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        public static extern bool WinHttpGetDefaultProxyConfiguration(ref WINHTTP_PROXY_INFO config);
-        [DllImport("winhttp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        public static extern bool WinHttpGetIEProxyConfigForCurrentUser(ref WinhttpCurrentUserIeProxyConfig pProxyConfig);
-    }
-    [Flags]
-    public enum EncTypes
-    {
-        NULL_DEFAULTS_TO_RC4_HMAC = 0x0,
-        DES_CBC_CRC = 0x01,
-        DES_CBC_MD5 = 0x02,
-        RC4_HMAC = 0x04,
-        AES128_CTS_HMAC_SHA1_96 = 0x08,
-        AES256_CTS_HMAC_SHA1_96 = 0x10,
-        FAST_Supported = 0x10000,
-        CompoundIdentity = 0x20000,
-        Claims_Supported = 0x40000,
-        Sid_Compression_Disabled = 0x80000
-    }
-
-    public class KrbEnum
-    {
-        public static string[] EnumerateKrb(int encType)
-        {
-        EncTypes  type = (EncTypes)encType;
-        string[] result = type.ToString().Split(new[] { ", " }, StringSplitOptions.RemoveEmptyEntries);
-        return result;
-        }
-    }
-
-    public class ServiceConfigHelper
-    {
-  
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
-    public struct QUERY_SERVICE_CONFIG
-    {
-        public int dwServiceType;
-        public int dwStartType;
-        public int dwErrorControl;
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string lpBinaryPathName;
-        public int dwTagId;
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string lpLoadOrderGroup;
-        public int dwDependencies;
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string lpServiceStartName; // This is the service account name
-        public IntPtr lpDisplayName;
-    }
-
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-    public static extern IntPtr OpenSCManager(string lpMachineName, string lpDatabaseName, uint dwDesiredAccess);
-
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-    public static extern IntPtr OpenService(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
-
-    [DllImport("advapi32.dll", SetLastError = true)]
-    public static extern bool CloseServiceHandle(IntPtr hSCObject);
-
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-    public static extern bool QueryServiceConfig(IntPtr hService, IntPtr lpServiceConfig, int cbBufSize, out int pcbBytesNeeded);
-
-    const uint SC_MANAGER_ALL_ACCESS = 0xF003F;
-    const uint SERVICE_QUERY_CONFIG = 0x0001;
-
-    // Method to get the service account name
-    public static string GetServiceAccount(string serviceName)
-    {
-        IntPtr scmHandle = OpenSCManager(null, null, SC_MANAGER_ALL_ACCESS);
-        if (scmHandle == IntPtr.Zero)
-        {
-            return "OpenSCManager_failed";
-        }
-
-        IntPtr serviceHandle = OpenService(scmHandle, serviceName, SERVICE_QUERY_CONFIG);
-        if (serviceHandle == IntPtr.Zero)
-        {
-            CloseServiceHandle(scmHandle);
-                return "OpenService_failed";
-        }
-
-        int bytesNeeded = 0;
-        QueryServiceConfig(serviceHandle, IntPtr.Zero, 0, out bytesNeeded); // Find out how much memory is needed
-
-        IntPtr queryConfigBuffer = Marshal.AllocHGlobal(bytesNeeded);
-        bool success = QueryServiceConfig(serviceHandle, queryConfigBuffer, bytesNeeded, out bytesNeeded);
-        if (!success)
-        {
-            Marshal.FreeHGlobal(queryConfigBuffer);
-            CloseServiceHandle(serviceHandle);
-            CloseServiceHandle(scmHandle);
-            return "QueryServiceConfig_failed";
-        }
-
-        QUERY_SERVICE_CONFIG qsc = (QUERY_SERVICE_CONFIG)Marshal.PtrToStructure(queryConfigBuffer, typeof(QUERY_SERVICE_CONFIG));
-        string serviceAccount = qsc.lpServiceStartName;
-
-        Marshal.FreeHGlobal(queryConfigBuffer);
-        CloseServiceHandle(serviceHandle);
-        CloseServiceHandle(scmHandle);
-
-        return serviceAccount;
-    }
-    }
-"@
 #endregion
 ##########################################################################
 #region Localization
@@ -346,20 +506,20 @@ function Get-UILocalizedStrings {
             @{ Text = "The collected data may contain Personally Identifiable Information (PII) and/or sensitive data, such as (but not limited to) IP addresses; PC names; and user names."; Bold = $false; Indent = $false }
             @{ Text = "When sharing data with Microsoft Support a **Secure File Transfer** tool must be used - Discuss this with your support professional and also any concerns you may have."; Bold = $false; Indent = $false }
             @{ Text = "___"; Bold = $false; Indent = $false}
-            @{ Text = "The script supports two scenario:  **Configuration only** and **Runtime tracing**."; Bold = $false; Indent = $false }
+            @{ Text = "The script supports two scenarios:  **Configuration only** and **Runtime tracing**."; Bold = $false; Indent = $false }
             @{ Text = "**Configuration only** collects static configuration information and relevant event logs and is primarily used for post-mortem scenarios and when validating existing configurations."; Bold = $false; Indent = $true }
             @{ Text = "**Runtime tracing** allows for troubleshooting problems that can be actively reproduced. The data collection in Runtime tracing is furthermore extensible through the following options:
 `t-***Network Traces*** : *enabled by default* 
-`t-***Performance Counters*** : *disabled by default; only need for performance related issues*
+`t-***Performance Counters*** : *disabled by default; only needed for performance related issues*
 `t-***LDAP traces*** : *ADFS servers only; disabled by default - should only be enabled if required by Microsoft Support*
 `t-***WAP Traces*** : *WAP servers only; disabled by default - use when troubleshooting app publishing*"; Bold = $false; Indent = $true }
             @{ Text = "*unless otherwise instructed we recommend to keep the default options"; Bold = $false; Indent = $true }
             @{ Text = "Type a file path or click Browse to select a destination folder for the collected data. Ensure that the selected location has sufficient free space (expect between **4 GB** and **10 GB**) and that you have write permissions to it."; Bold = $false; Indent = $true }
-            @{ Text = "Once you click **OK**, the script collects the configuration informations and prepares the trace logs. It will pause when preparations are completed awaiting further input. This pause let's you set up tracing on additional farm nodes."; Bold = $false; Indent = $true }
+            @{ Text = "Once you click **OK**, the script collects the configuration information and prepares the trace logs. It will pause when preparations are completed awaiting further input. This pause lets you set up tracing on additional farm nodes."; Bold = $false; Indent = $true }
             @{ Text = "When all systems are setup for tracing press '**CTRL + Y**' to start capturing data. Repeat this step on each node you want to run the traces on."; Bold = $false; Indent = $true }
             @{ Text = "The script will confirm when tracing is active and you can then reproduce the problem.
 Press '**CTRL + Y**' again to stop the tracing."; Bold = $false; Indent = $true }
-            @{ Text = "At compleption, the temporary folder will be compressed into a single **.zip** file at the specified destination folder."; Bold = $false; Indent = $true }
+            @{ Text = "At completion, the temporary folder will be compressed into a single **.zip** file at the specified destination folder."; Bold = $false; Indent = $true }
             @{ Text = "**Important:**
 `t- try to run the capture during periods of low authentication activity.
 `t- the script is intended for short diagnostic sessions - do not leave it running for extended periods.
@@ -576,7 +736,7 @@ Appuyez à nouveau sur '**CTRL + Y**' pour arrêter le traçage."; Bold = $false
             @{ Text = "收集的数据可能包含个人身份信息 (PII) 和/或敏感数据，例如（但不限于）IP 地址、计算机名称和用户名。"; Bold = $false; Indent = $false }
             @{ Text = "与 Microsoft Support 共享数据时，必须使用**安全文件传输**工具 - 请与您的支持专业人员讨论此事以及您可能有的任何疑虑。"; Bold = $false; Indent = $false }
             @{ Text = "___"; Bold = $false; Indent = $false}
-            @{ Text = "此脚本支持两种方案：**仅配置资讯**和**运行时跟踪**。"; Bold = $false; Indent = $false }
+            @{ Text = "此脚本支持两种方案：**仅配置**和**运行时跟踪**。"; Bold = $false; Indent = $false }
             @{ Text = "**仅配置**收集静态配置信息和相关事件日志，主要用于事后分析和验证现有配置。"; Bold = $false; Indent = $true }
             @{ Text = "**运行时跟踪**允许对可以主动重现的问题进行故障排除。数据收集可通过以下选项进行扩展：
 `t-**网络跟踪** : 默认启用
@@ -605,7 +765,8 @@ Appuyez à nouveau sur '**CTRL + Y**' pour arrêter le traçage."; Bold = $false
         OptionsHeader = "الخيارات"
         NetTraceLabel = "جمع بيانات اتصال الشبكة"
         PerfLabel = "جمع بيانات الأداء"
-        AdvancedHeader = if (!$IsProxy) { "خيارات متقدمة (قد يتم إعادة تشغيل الخدمات)" } else { "خيارات متقدمة" }
+        AdvancedHeader = "خيارات متقدمة"
+        AdvancedWarning = if (!$IsProxy) { "قد يتم إعادة تشغيل الخدمات" } else { $null }
         AdvancedLabel = if (!$IsProxy) { "جمع بيانات LDAP " } else { "جمع بيانات WAP " }
         DestFolder = "المجلد"
         BrowseBtn = "استعراض..."
@@ -648,12 +809,13 @@ Appuyez à nouveau sur '**CTRL + Y**' pour arrêter le traçage."; Bold = $false
 #endregion Localization
 ##########################################################################
 #region UI
-function filepathvalidformat {
+function Test-PathFormat {
     param (
         $path
     )
-    # Regular expression to match a valid filesystem path format
-    $filepathreg = '^(?:[a-zA-Z]:\\|\\\\[\d\D]|\.{1,2}\\)([^<>:"\\|?*]+\\)*[^<>:"\\|?*]*$' #'^(?:[a-zA-Z]:\\|\\\\|\.{1,2}\\)([^<>:"\\|?*]+\\)*[^<>:"\\|?*]*$'
+    # Regular expression to match a valid filesystem path format: local (C:\...), UNC (\\server\share\...) or relative (.\ or ..\)
+    # keep in sync with the ValidateScript of the -Path parameter
+    $filepathreg = '^(?:[a-zA-Z]:\\|\\\\[^<>:"/\\|?*]+\\[^<>:"/\\|?*]+(?:\\|$)|\.{1,2}\\)([^<>:"\\|?*]+\\)*[^<>:"\\|?*]*$'
     return [regex]::IsMatch($path, $filepathreg)
 }
 
@@ -970,15 +1132,8 @@ function Show-FolderBrowserDialog {
 
     $fbWindow.Owner = $Window
 
-    # Match main window font/direction for current language
-    $fbFont = switch ($script:currentLang) {
-        'ZHS' { 'Microsoft YaHei, Segoe UI' }
-        'ZH'  { 'Microsoft JhengHei, Segoe UI' }
-        'JP'  { 'Yu Gothic UI, Meiryo, Segoe UI' }
-        'AR'  { 'Sakkal Majalla, Segoe UI' }
-        default { 'Segoe UI' }
-    }
-    $fbWindow.FontFamily    = [System.Windows.Media.FontFamily]::new($fbFont)
+    # Match main window font/direction for current language (the main window already has the right font, see $setLanguage)
+    $fbWindow.FontFamily    = $Window.FontFamily
     $fbWindow.FlowDirection = $Window.FlowDirection
 
     $result = $fbWindow.ShowDialog()
@@ -1082,7 +1237,7 @@ function Add-TextBlockInlines {
     }
 }
 
-function Build-TextBlockPanel {
+function New-TextBlockPanel {
     <#
     .SYNOPSIS
         Populates a StackPanel from an array of @{Text; Bold; Indent} parts.
@@ -1370,7 +1525,7 @@ $eulaParts = @(
     $acceptBtn  = $eulaWindow.FindName("AcceptBtn")
     $declineBtn = $eulaWindow.FindName("DeclineBtn")
 
-    Build-TextBlockPanel -Panel $eulaPanel -Parts $eulaParts
+    New-TextBlockPanel -Panel $eulaPanel -Parts $eulaParts
 
     $acceptBtn.Add_Click({
         $eulaWindow.Tag = "Accept"
@@ -1387,11 +1542,7 @@ $eulaParts = @(
 }
 #endregion EULA
 
-Function RunDialog {
-
-$advancedHeader  = "Advanced Options"
-$advancedWarning = if (!$isproxy) { "Can cause service restarts" } else { $null }
-$advancedLabel   = if (!$isproxy) { "LDAP Traces" } else { "WAP Traces" }
+Function Show-RunDialog {
 
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -1705,10 +1856,6 @@ function Set-AdvancedGroupHeader {
     }
 }
 
-# Set dynamic header and label for the advanced options
-Set-AdvancedGroupHeader -HeaderText $advancedHeader -WarningText $advancedWarning
-$advancedCheck.Content = $advancedLabel
-
 # Language dropdown
 $LangCombo = $Window.FindName("LangCombo")
 $langMap = [ordered]@{
@@ -1761,7 +1908,7 @@ $setLanguage = {
     $cnlbtn.Content        = $s.CancelBtn
 
     # Description panel
-    Build-TextBlockPanel -Panel $DescriptionPanel -Parts $s.DescriptionParts
+    New-TextBlockPanel -Panel $DescriptionPanel -Parts $s.DescriptionParts
 
     # Font family for CJK languages
     $fontFamily = switch ($lang) {
@@ -1798,16 +1945,25 @@ $LangCombo.Add_SelectionChanged({
 
 # ---- Event Handlers ----
 
+# OK is only enabled when a scenario is selected AND a valid destination path is entered
+$updateOkState = {
+    $scenarioSelected = [bool]$cfgonly.IsChecked -or [bool]$TracingMode.IsChecked
+    $pathValid = -not [string]::IsNullOrWhiteSpace($TargetFolder.Text) -and (Test-PathFormat $TargetFolder.Text)
+    $Okbtn.IsEnabled = $scenarioSelected -and $pathValid
+}
+
 # "Configuration only" checked/unchecked
 $cfgonly.Add_Checked({
     $TracingMode.IsEnabled  = $false
     $NetTrace.IsEnabled     = $false
     $perfc.IsEnabled        = $false
     $advancedCheck.IsEnabled = $false
+    & $updateOkState
 })
 $cfgonly.Add_Unchecked({
     $TracingMode.IsEnabled = $true
     $NetTrace.IsEnabled    = $false
+    & $updateOkState
 })
 
 # "Runtime Tracing" checked/unchecked
@@ -1817,6 +1973,7 @@ $TracingMode.Add_Checked({
     $NetTrace.IsChecked      = $true
     $perfc.IsEnabled         = $true
     $advancedCheck.IsEnabled = $true
+    & $updateOkState
 })
 $TracingMode.Add_Unchecked({
     $cfgonly.IsEnabled       = $true
@@ -1826,6 +1983,7 @@ $TracingMode.Add_Unchecked({
     $perfc.IsEnabled         = $false
     $advancedCheck.IsChecked = $false
     $advancedCheck.IsEnabled = $false
+    & $updateOkState
 })
 
 # Browse button (WPF folder browser — works on Server Core)
@@ -1842,7 +2000,7 @@ $SelFolder.Add_Click({
 
 # Validate path on text change
 $TargetFolder.Add_TextChanged({
-    $Okbtn.IsEnabled = filepathvalidformat $TargetFolder.Text
+    & $updateOkState
 })
 
 # OK button
@@ -1877,31 +2035,23 @@ else {
 }
 }
 
-Function Pause { param([String]$Message,[String]$MessageTitle,[String]$MessageC)
-   # "ReadKey" not supported in PowerShell ISE.
-   If ($psISE) {
-      # Show MessageBox UI instead
-      $Shell = New-Object -ComObject "WScript.Shell"
-      $Shell.Popup($Message, 0, $MessageTitle, 0)|Out-Null
-      Return
-   }
-   #If not ISE we prompt for key stroke
-    Write-Host -NoNewline $MessageC -ForegroundColor Yellow
+Function Wait-UserKeyPress { param([String]$Message)
+    # Waits for CTRL+Y in the console (PowerShell ISE is blocked at script start)
+    Write-Host -NoNewline $Message -ForegroundColor Yellow
     do {$keyInfo = [Console]::ReadKey($false)} until ($keyInfo.Key -eq 'Y' -and $keyInfo.Modifiers -eq 'Control')
 }
 #endregion
 ##########################################################################
 #region Functions
-Function IsAdminAccount {
-    #return ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    return $true
+Function Test-IsAdmin {
+    return ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-Function IsServerOS {
+Function Test-IsServerOS {
     $regkey = "HKLM:SYSTEM\CurrentControlSet\Control\ProductOptions"
     $name = "ProductType"
     $regkeyvalue = Get-ItemProperty -Path $regkey -Name $name -ErrorAction Ignore
-    #return value can be "WinNT" for client OS, "ServerNT" for server OS and "LanmanNT" for domain controllers. We consider aboth ServerNT and LanmanNT as Server OS
+    #return value can be "WinNT" for client OS, "ServerNT" for server OS and "LanmanNT" for domain controllers. We consider both ServerNT and LanmanNT as Server OS
     return $regkeyvalue.ProductType -ne 'WinNT'
 }
 
@@ -1912,42 +2062,46 @@ function Test-IsWAPInstalled {
     return $result
 }
 
-function LDAPQuery {
+function Invoke-LdapQuery {
   param(
 	[string]$filter,
 	[string[]]$att,
     [string]$conn,
     [string]$basedn
   )
-    [System.Reflection.Assembly]::LoadWithPartialName("System.DirectoryServices.Protocols") | Out-Null
-    [System.Reflection.Assembly]::LoadWithPartialName("System.Net")| Out-Null
+    # Returns a SearchResponse on success, otherwise the exception object (never $null),
+    # so callers can always test $re.GetType().Name -eq 'SearchResponse'.
 
-    $c = New-Object System.DirectoryServices.Protocols.LdapConnection ($conn)
+    $c = $null
+    try {
+        $c = New-Object System.DirectoryServices.Protocols.LdapConnection ($conn)
+        $c.SessionOptions.SecureSocketLayer = $false
+        $c.SessionOptions.Sealing = $true
+        $c.SessionOptions.Signing = $true
+        $c.AuthType = [System.DirectoryServices.Protocols.AuthType]::Kerberos
+        #rather timeout than waiting for too long... (set before Bind so it also applies to the bind)
+        $c.Timeout = [timespan]::FromSeconds(45)
+        $c.Bind()
 
-    $c.SessionOptions.SecureSocketLayer = $false;
-    $c.SessionOptions.Sealing = $true
-    $c.SessionOptions.Signing = $true
-    $c.AuthType = [System.DirectoryServices.Protocols.AuthType]::Kerberos
-    $c.Bind();
-    #rather timeout than waiting for too long...
-    $c.Timeout=[timespan]::FromSeconds(45)
-    
-    if([string]::IsNullOrEmpty($basedn)) { 
-        $basedn = (New-Object System.DirectoryServices.DirectoryEntry("LDAP://$conn/RootDSE")).DefaultNamingContext 
+        if ([string]::IsNullOrEmpty($basedn)) {
+            $basedn = (New-Object System.DirectoryServices.DirectoryEntry("LDAP://$conn/RootDSE")).DefaultNamingContext
+        }
+
+        $scope = [System.DirectoryServices.Protocols.SearchScope]::Subtree
+        $r = New-Object System.DirectoryServices.Protocols.SearchRequest -ArgumentList $basedn,$filter,$scope,$att
+        return $c.SendRequest($r)
     }
-    
-    $scope = [System.DirectoryServices.Protocols.SearchScope]::Subtree
-    $r = New-Object System.DirectoryServices.Protocols.SearchRequest -ArgumentList $basedn,$filter,$scope,$att
-    
-    $re = try { $c.SendRequest($r) } 
-          catch { $_.Exception.InnerException }
-
-    $c.Dispose()
-    
-    return $re
+    catch {
+        # .NET method errors arrive wrapped (MethodInvocationException); return the real LDAP exception if there is one
+        if ($null -ne $_.Exception.InnerException) { return $_.Exception.InnerException }
+        return $_.Exception
+    }
+    finally {
+        if ($null -ne $c) { $c.Dispose() }
+    }
 }
 
-function get-Certificatesfromstore {
+function Get-CertificatesFromStore {
     param(
       [string]$StoreName
     )
@@ -1960,7 +2114,58 @@ function get-Certificatesfromstore {
     return $certcollection
 }
 
-function Get-CertificatesByStore {
+# Returns provider, exportability and key spec of a certificate's private key, for CAPI (CSP) and CNG (KSP) keys.
+# The legacy .PrivateKey property only works for CAPI keys; for CNG keys it returns $null, so the RSA/ECDsa extension methods are used.
+function Get-CertificateKeyInfo {
+    param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
+
+    # CAPI (CSP) key: CspKeyContainerInfo via the legacy PrivateKey property
+    $csp = $null
+    try { $csp = $Certificate.PrivateKey.CspKeyContainerInfo } catch { }
+    if ($null -ne $csp) {
+        return [PSCustomObject]@{
+            Exportable   = $csp.Exportable
+            ProviderName = $csp.ProviderName
+            Keyspec      = switch ($csp.KeyNumber) { 'Exchange' { 'AT_EXCHANGE' } 'Signature' { 'AT_SIGNATURE' } default { [string]$csp.KeyNumber } }
+        }
+    }
+
+    # CNG (KSP) key: RSA or ECDsa key object exposing the CngKey
+    $key = $null
+    try {
+        $key = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($Certificate)
+        if ($null -eq $key) { $key = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($Certificate) }
+        if ($null -ne $key -and $key.Key -is [System.Security.Cryptography.CngKey]) {
+            $exportFlags = [System.Security.Cryptography.CngExportPolicies]::AllowExport -bor [System.Security.Cryptography.CngExportPolicies]::AllowPlaintextExport
+            return [PSCustomObject]@{
+                Exportable   = [bool]($key.Key.ExportPolicy -band $exportFlags)
+                ProviderName = $key.Key.Provider.Provider
+                Keyspec      = 'CNG'
+            }
+        }
+    }
+    catch {
+        return [PSCustomObject]@{ Exportable = $null; ProviderName = "unknown (key not accessible: $($_.Exception.Message))"; Keyspec = 'CNG' }
+    }
+    finally {
+        if ($null -ne $key) { $key.Dispose() }
+    }
+
+    return [PSCustomObject]@{ Exportable = $null; ProviderName = 'unknown'; Keyspec = 'unknown' }
+}
+
+# Returns the subkey names (certificate thumbprints) under an HKLM key as a case-insensitive set; empty set if the key is missing.
+# Used by Get-CertificateReport: one registry read per store instead of 2x Test-Path per certificate (much faster).
+function Get-ThumbprintSet([string]$subKeyPath) {
+    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($subKeyPath)
+    if ($null -ne $key) {
+        try { foreach ($n in $key.GetSubKeyNames()) { [void]$set.Add($n) } } finally { $key.Close() }
+    }
+    return ,$set
+}
+
+function Get-CertificateReport {
     param (
         [Parameter(Mandatory=$true)]
         [ValidateSet("My", "Root", "CA", "NtAuth", "ADFSTrustedDevices", "ClientAuthIssuer")]
@@ -1968,80 +2173,67 @@ function Get-CertificatesByStore {
     )
 
     $storePath = switch ($StoreName) {
-        "My" { [System.Security.Cryptography.X509Certificates.StoreName]::My }
+        "My"   { [System.Security.Cryptography.X509Certificates.StoreName]::My }
         "Root" { [System.Security.Cryptography.X509Certificates.StoreName]::Root }
-        "CA" { 'CA' } # [System.Security.Cryptography.X509Certificates.StoreName]::CertificateAuthority seems to be not working so using the Alias CA instead
-        "NtAuth" { 'NtAuth' }
-        "ADFSTrustedDevices" { 'ADFSTrustedDevices' }
-        "ClientAuthIssuer" { 'ClientAuthIssuer' }
+        default { $StoreName }
     }
 
-    $certs = get-Certificatesfromstore $storePath
-    $mycert = @()
+    # read once per store: which thumbprints come from AD (EnterpriseCertificates) or GPO (Policies)
+    if ($StoreName -in 'Root','CA') {
+        $dsSet  = Get-ThumbprintSet "SOFTWARE\Microsoft\EnterpriseCertificates\$StoreName\Certificates"
+        $gpoSet = Get-ThumbprintSet "SOFTWARE\Policies\Microsoft\SystemCertificates\$StoreName\Certificates"
+    }
 
-    foreach ($cert in $certs) {
-        $obj = New-Object -TypeName PSObject
-        $obj | Add-Member -MemberType NoteProperty -Name "Issuer" -Value $cert.Issuer
-        if(($cert.FriendlyName)){$obj | Add-Member -MemberType NoteProperty -Name "FriendlyName" -Value $cert.FriendlyName}
-        $obj | Add-Member -MemberType NoteProperty -Name "Subject" -Value $cert.Subject
-        $obj | Add-Member -MemberType NoteProperty -Name "NotAfter" -Value $cert.NotAfter
-        $obj | Add-Member -MemberType NoteProperty -Name "NotBefore" -Value $cert.NotBefore
-        $obj | Add-Member -MemberType NoteProperty -Name "SerialNumber" -Value $cert.SerialNumber
-        $obj | Add-Member -MemberType NoteProperty -Name "ThumbPrint" -Value $cert.Thumbprint
+    $report = New-Object System.Collections.Generic.List[object]
 
-        # PrivateKey and related properties for MY store
+    foreach ($cert in (Get-CertificatesFromStore $storePath)) {
+        $props = [ordered]@{ Issuer = $cert.Issuer }
+        if ($cert.FriendlyName) { $props.FriendlyName = $cert.FriendlyName }
+        $props.Subject      = $cert.Subject
+        $props.NotAfter     = $cert.NotAfter
+        $props.NotBefore    = $cert.NotBefore
+        $props.SerialNumber = $cert.SerialNumber
+        $props.ThumbPrint   = $cert.Thumbprint
+
         if ($StoreName -eq "My") {
-            $obj | Add-Member -MemberType NoteProperty -Name "PrivateKey" -Value $cert.HasPrivateKey
-            $obj | Add-Member -MemberType NoteProperty -Name "Exportable" -Value $cert.PrivateKey.CspKeyContainerInfo.Exportable
-            $obj | Add-Member -MemberType NoteProperty -Name "ProviderName" -Value $cert.PrivateKey.CspKeyContainerInfo.ProviderName
-
-            $keyspec = (($cert.PrivateKey).CspKeyContainerInfo).KeyNumber
-            $keyspecName = switch ($keyspec) {
-                "Exchange" { "AT_EXCHANGE" }
-                "Signature" { "AT_SIGNATURE" }
-                default { "CNG" }
-            }
-            $obj | Add-Member -MemberType NoteProperty -Name "Keyspec" -Value $keyspecName
-        }
-
-        # Root/Non-Root check and origin determination for other stores
-        if ($StoreName -ne "My") {
-            if ($cert.Subject -ne $cert.Issuer) {
-                $obj | Add-Member -MemberType NoteProperty -Name "IsRoot" -Value 'Non-Root'
+            $props.PrivateKey = $cert.HasPrivateKey
+            if ($cert.HasPrivateKey) {
+                $keyInfo = Get-CertificateKeyInfo $cert
+                $props.Exportable   = $keyInfo.Exportable
+                $props.ProviderName = $keyInfo.ProviderName
+                $props.Keyspec      = $keyInfo.Keyspec
             } else {
-                $obj | Add-Member -MemberType NoteProperty -Name "IsRoot" -Value 'Root'
+                $props.Exportable   = $null
+                $props.ProviderName = $null
+                $props.Keyspec      = 'n/a (no private key)'
             }
-
-            # Determine the origin based on store type
-            $certsrc = $null
-            if ($StoreName -eq "NtAuth") {  $obj | Add-Member -MemberType NoteProperty -Name "Origin" -Value 'DirectoryService' } 
-            elseif ($StoreName -eq "ADFSTrustedDevices") { $obj | Add-Member -MemberType NoteProperty -Name "Origin" -Value 'ADFS' }
-            elseif ($StoreName -eq "ClientAuthIssuer") { $obj | Add-Member -MemberType NoteProperty -Name "Origin" -Value 'Registry' } 
-            else {
-                $ds = "HKLM:\SOFTWARE\Microsoft\EnterpriseCertificates\$StoreName\Certificates\" + $cert.Thumbprint
-                $gpo = "HKLM:\SOFTWARE\Policies\Microsoft\SystemCertificates\$StoreName\Certificates\" + $cert.Thumbprint
-
-                if ([bool](Test-Path $ds)) { $certsrc = "DirectoryService" }
-                if ([bool](Test-Path $gpo)) { $certsrc = "GroupPolicy" }
-                if (![string]::IsNullOrEmpty($certsrc)) { $obj | Add-Member -MemberType NoteProperty -Name "Origin" -Value $certsrc } 
-                else { $obj | Add-Member -MemberType NoteProperty -Name "Origin" -Value 'Registry' }
+        }
+        else {
+            $props.IsRoot = if ($cert.Subject -ne $cert.Issuer) { 'Non-Root' } else { 'Root' }
+            $props.Origin = switch ($StoreName) {
+                "NtAuth"             { 'DirectoryService' }
+                "ADFSTrustedDevices" { 'ADFS' }
+                "ClientAuthIssuer"   { 'Registry' }
+                default {
+                    if ($gpoSet.Contains($cert.Thumbprint))    { 'GroupPolicy' }
+                    elseif ($dsSet.Contains($cert.Thumbprint)) { 'DirectoryService' }
+                    else                                       { 'Registry' }
+                }
             }
         }
 
-        $mycert += $obj
+        $report.Add([PSCustomObject]$props)
     }
 
-    # We check ClientAuthIssuer only if a binding was configured. An empty store can cause issues so warn.
-    if ($StoreName -eq "ClientAuthIssuer" -and $mycert.Count -eq 0) {
-        $mycert = "WARNING: ClientAuthIssuers is configured on an ADFS related binding but the Certificate store is empty. This can break Certificate Based authentication for users"
+    if ($StoreName -eq "ClientAuthIssuer" -and $report.Count -eq 0) {
+        return "WARNING: ClientAuthIssuers is configured on an ADFS related binding but the Certificate store is empty. This can break Certificate Based authentication for users"
     }
-
-    return $mycert
+    return $report
 }
 
 function Test-IsWID {
     # Try to get the SecurityTokenService object and its configuration DB connection string
-    $sts = Get-WmiObject -Namespace root\ADFS -Class SecurityTokenService -ErrorAction SilentlyContinue
+    $sts = Get-CimInstance -Namespace root/ADFS -ClassName SecurityTokenService -ErrorAction SilentlyContinue
     $connectionString = $sts.ConfigurationDatabaseConnectionString
     # Determine if it's using WID or SSEE
     $result = $connectionString -match "##wid" -or $connectionString -match "##ssee"
@@ -2060,13 +2252,19 @@ function Test-IsWID {
 }
 
 function Get-ADFSDBStateFromWID {
-      
+
+$errtemplate= @"
+Error: Failed to query ADFS database information from WID.
+Details: {0}
+"@
+
    $dbconfig = Test-IsWID
    $dbstates = @{}
    
-   #skip if not WID exit.we shouldnt get this ever since we check before calling this function
+   #fail-safe: should never be reached, the caller checks IsWID before calling this function.
+   #clean return (not break: outside a loop break would end the whole script before the archive is created)
     if (!$dbconfig.IsWID) {
-        break
+        return "Information: The AD FS configuration database is not WID (Windows Internal Database). WID database status not collected."
     }
 
     #Verify Service Account for WIDService 
@@ -2158,11 +2356,6 @@ $dbstatustemplate= @'
             $connection.Dispose()
         }
         } else {
-
-$errtemplate= @"
-Error: Failed to query ADFS database informations from WID.
-Details: {0}
-"@
             return $([string]::Format($errtemplate, 'WID (Windows Internal Database) service is not running.'))
         }
     
@@ -2196,7 +2389,7 @@ Details: {0}
     }
 }
 
-function get-servicesettingsfromdb {
+function Get-ServiceSettingsFromDb {
       param(
     [Parameter(Mandatory=$true)]
     [string]$DBConnectionString
@@ -2285,33 +2478,27 @@ The operating system version is lower than Windows Server 2019 (10.0.17763). The
    }
    return ($returnmsg)
 }
-Function Test-WiaSupportedUseragents {
+Function Test-WiaSupportedUserAgents {
     # Unsupported user agents may cause issues with WIA authentication on various platforms if internal. In particular mobile apps using webview controls or devices that dont support wia per se
     # usually this is due to using too generic user agents. Update the list as needed. We will extend this list as needed
     $unsupported=@("Mozilla/5.0","Mozilla/4.0","Chrome","FireFox","Safari","Opera","Vivaldi","Brave","OPR","Edg/*","Edge/*","Edg/","Edge/","Edge/12","Webkit/","=~Windows\s*NT.*Edge")
     $agents = (get-adfsproperties).WiasupportedUseragents
-    $commonItems=@()
-    
-    if (!($null -eq $agents) -and !($null -eq $unsupported)) {
-        $commonItems = [System.Linq.Enumerable]::Intersect(
+    # configured agents that are on the unsupported list (LINQ Intersect: fast hash lookup, case-sensitive, order of $unsupported).
+    # Wrapped in @() so the result is a real array with a reliable .Count (the bare LINQ iterator only worked by accident).
+    $commonItems = @([System.Linq.Enumerable]::Intersect(
                        [System.Collections.Generic.List[object]]@($unsupported),
                        [System.Collections.Generic.List[object]]@($agents)
-                       )
-     }
-     
-    if ($commonItems.Count -gt 0) {
-        $commonItemsArray = [System.Linq.Enumerable]::ToArray(
-                            [System.Collections.Generic.IEnumerable[object]]$commonItems
-                            )
+                     ))
 
+    if ($commonItems.Count -gt 0) {
         $sb = New-Object System.Text.StringBuilder
-        for ($i = 0; $i -lt $commonItemsArray.Length; $i++) {
+        foreach ($item in $commonItems) {
             [void]$sb.Append("   - ")
-            [void]$sb.AppendLine([string]$commonItemsArray[$i])
+            [void]$sb.AppendLine([string]$item)
         }
     
         $msgvalue = [String]::Format(
-"Warning: The following WiaSupportUseragents are known to cause unexpected signin issues with certain device platforms:`r`n{0}`The agent string(s) listed are either too generic, lacking device platforms identifiers
+"Warning: The following WiaSupportedUserAgents are known to cause unexpected signin issues with certain device platforms:`r`n{0}The agent string(s) listed are either too generic, lacking device platforms identifiers
 or are generally outdated and no longer applicable",$sb)
     
         $message = New-Object -TypeName PSObject
@@ -2327,7 +2514,6 @@ If a misconfiguration exists it is currently not known by this script.")
     return $message
 }
 
-
 function Get-AzureMFAConfig {
     $dbconfig = Test-IsWID
     #skip if WID is not started as it would definitely fail the query 
@@ -2337,7 +2523,7 @@ function Get-AzureMFAConfig {
     }
     
     try {
-        $ssd = get-servicesettingsfromdb -DBConnectionString $dbconfig.ConfigurationDatabaseConnectionString
+        $ssd = Get-ServiceSettingsFromDb -DBConnectionString $dbconfig.ConfigurationDatabaseConnectionString
     } catch {
         $errMsg = "Error: Reading Azure MFA Configuration failed."
         throw [System.Exception]::new($errMsg,$($_.Exception))
@@ -2351,7 +2537,7 @@ function Get-AzureMFAConfig {
     }
 }     
 
-function Get-ADFSAzureMfaAdapterconfig {
+function Get-ADFSAzureMfaAdapterConfig {
 #exception format template
 $errmsgformatter=@"
 Error: An error occurred whilst attempting to read the MFA Adapter Configuration.
@@ -2370,7 +2556,6 @@ Error: An error occurred whilst attempting to read the MFA Adapter Configuration
                          $_.Exception.InnerException.InnerException
                         )
         Return $errstr.TrimEnd()
-        break
     }
     
     #try to process the config if it was retrieved
@@ -2443,56 +2628,85 @@ Error: An error occurred whilst attempting to read the MFA Adapter Configuration
 }
 
 function Get-ProxySettings {
-    $proxycfg = [PSCustomObject]@{}
+    $userProxy   = [WinHttp]::GetIEProxyConfigForCurrentUser()
+    $systemProxy = [WinHttp]::GetDefaultProxyConfiguration()
 
-    $IEProxyConfig = New-Object WinhttpCurrentUserIeProxyConfig
-    [WinHttp]::WinHttpGetIEProxyConfigForCurrentUser([ref]$IEProxyConfig) |Out-Null
+    # empty values are shown explicitly, so "not configured" can't be mistaken for "not collected"
+    $show = { param($value) if ([string]::IsNullOrEmpty($value)) { '(not configured)' } else { $value } }
 
-    $WINHTTPPROXY = New-Object WINHTTP_PROXY_INFO
-    [WinHttp]::WinHttpGetDefaultProxyConfiguration([ref]$WINHTTPPROXY) |Out-Null
+    # access type in the wording of 'netsh winhttp show proxy', raw value in brackets
+    $accessType = switch ($systemProxy.AccessType) {
+        'NoProxy'        { 'Direct access (no proxy server)' }
+        'NamedProxy'     { 'Named proxy server' }
+        'AutomaticProxy' { 'Automatic proxy' }
+        'DefaultProxy'   { 'Default proxy' }
+        default          { 'Unknown' }
+    }
 
-    $proxycfg = @"
-IE ProxySetting of current CurrentUser: [$([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)]
+    return @"
+User proxy (Settings > Proxy / Internet Options)
 =============================================================
-AutoDetect:          $($IEProxyConfig.AutoDetect)
-AutoConfigUrl:       $($IEProxyConfig.AutoConfigUrl)
-ProxyName:           $($IEProxyConfig.Proxy)
-ProxyBypass:         $($IEProxyConfig.ProxyBypass)
+Account                        : $([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+Automatically detect settings  : $($userProxy.AutoDetect)
+Setup script (PAC) URL         : $(& $show $userProxy.AutoConfigUrl)
+Proxy server                   : $(& $show $userProxy.Proxy)
+Bypass list                    : $(& $show $userProxy.ProxyBypass)
+Note: these are the settings of the account running this script.
+      The AD FS service account can have different user proxy settings.
 
-WinHTTP Proxy Setting
+System proxy (WinHTTP, as shown by 'netsh winhttp show proxy')
 =============================================================
-AutoDetect:          $($WINHTTPPROXY.AccessType)
-ProxyName:           $($WINHTTPPROXY.Proxy)
-ProxyBypass:         $($WINHTTPPROXY.Bypass)
+Access type                    : $accessType ($($systemProxy.AccessType))
+Proxy server                   : $(& $show $systemProxy.Proxy)
+Bypass list                    : $(& $show $systemProxy.Bypass)
 "@
-
-    return $proxycfg
 }
 
-Function EnableDebugEvents ($events) {
-    if($TraceEnabled) {
-        	ForEach ($evt in $events) {
-	        	$TraceLog = New-Object System.Diagnostics.Eventing.Reader.EventlogConfiguration $evt
-        		$TraceLog.IsEnabled = $false
-        		$TraceLog.SaveChanges()
+Function Get-EventLogConfig ([string]$LogName) {
+    New-Object System.Diagnostics.Eventing.Reader.EventLogConfiguration $LogName
+}
 
-	        	if ($TraceLog.LogName -like "*Tracing/Debug*") {
-	        		$TraceLog.ProviderLevel = 5
-        			$TraceLog.IsEnabled = $true
-	        		$TraceLog.SaveChanges()
-        		}
-        		elseif($TraceLog.IsEnabled -eq $false) {
-        			$tracelog.MaximumSizeInBytes = '50000000'
-	        		$TraceLog.IsEnabled = $true
-	        		$TraceLog.SaveChanges()
-	           	}
-	        }
+Function Enable-DebugEventLog ($events) {
+    if($TraceEnabled) {
+        ForEach ($evt in $events) {
+            try {
+                $TraceLog = Get-EventLogConfig $evt
+                # capture the original state before any change (restored by Disable-DebugEventLog)
+                $EventLogOriginal[$evt] = @{
+                    IsEnabled          = $TraceLog.IsEnabled
+                    MaximumSizeInBytes = $TraceLog.MaximumSizeInBytes
+                    ProviderLevel      = $TraceLog.ProviderLevel
+                }
+
+                if ($TraceLog.LogName -like "*Tracing/Debug*") {
+                    # debug channel: restart with verbose level (settings can only be changed while the log is disabled)
+                    # deliberately NO size limit: the sampled volume can't be predicted and traces may run for a long time;
+                    # the protection is that Disable-DebugEventLog always turns the log off at the end
+                    $TraceLog.IsEnabled = $false
+                    $TraceLog.SaveChanges()
+                    $TraceLog.ProviderLevel = 5
+                    $TraceLog.IsEnabled = $true
+                    $TraceLog.SaveChanges()
+                }
+                else {
+                    # other logs (CAPI2, WAP Session): during the trace at least 100 MB, whether they were running or not
+                    # (the 1 MB default is far too small); larger sizes are kept. All logs are turned off again at the end.
+                    $minSize = 104857600
+                    if ($TraceLog.MaximumSizeInBytes -lt $minSize -or -not $TraceLog.IsEnabled) {
+                        if ($TraceLog.MaximumSizeInBytes -lt $minSize) { $TraceLog.MaximumSizeInBytes = $minSize }
+                        $TraceLog.IsEnabled = $true
+                        $TraceLog.SaveChanges()
+                    }
+                }
+            }
+            catch { Write-Host "Could not configure event log '$evt': $($_.Exception.Message)" -ForegroundColor Yellow }
+        }
     }
     else
     { Write-Host "Debug Event Logging skipped due to selected scenario" -ForegroundColor DarkCyan }
 }
 
-Function LogManStart {
+Function Start-EtwTrace {
     if($TraceEnabled) {
         Push-Location $TraceDir
 	        ForEach ($ets in $LogmanOn)
@@ -2504,24 +2718,42 @@ Function LogManStart {
     else { Write-Host "ETW Tracing skipped due to selected scenario" -ForegroundColor DarkCyan }
 }
 
-Function EnableNetlogonDebug {
+Function Enable-NetlogonDebug {
     if($TraceEnabled) {
-        $key = (get-item -PATH "HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon")
-        $subkey = $key.OpenSubKey("Parameters",$true)
-        Write-host "Enabling Netlogon Debug Logging" -ForegroundColor DarkCyan
+        $subkey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($NetlogonParamsKey, $true)
+        if ($null -eq $subkey) {
+            Write-Host "Netlogon Parameters key not found. Netlogon Debug Logging skipped" -ForegroundColor Yellow
+            return
+        }
+        try {
+            # Capture the original state (existence, data, type) right before changing it
+            foreach ($name in @($setDBFlag, $setNLMaxLogSize)) {
+                if ($subkey.GetValueNames() -icontains $name) {
+                    $NetlogonOriginal[$name] = @{
+                        Exists = $true
+                        Value  = $subkey.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                        Kind   = $subkey.GetValueKind($name)
+                    }
+                } else {
+                    $NetlogonOriginal[$name] = @{ Exists = $false }
+                }
+            }
 
-        $subkey.SetValue($setDBFlag,$setvalue,$setvaltype)
+            Write-host "Enabling Netlogon Debug Logging" -ForegroundColor DarkCyan
+            $subkey.SetValue($setDBFlag,$setvalue,$setvaltype)
 
-        Write-host "Increasing Netlogon Debug Size to 100 MB" -ForegroundColor DarkCyan
-        $subkey.SetValue($setNLMaxLogSize,$setvalue2,$setvaltype2)
-
-        #cleanup and close the write  handle
-        $key.Close()
+            Write-host "Increasing Netlogon Debug Size to 100 MB" -ForegroundColor DarkCyan
+            $subkey.SetValue($setNLMaxLogSize,$setvalue2,$setvaltype2)
+        }
+        finally {
+            # always close the write handle
+            $subkey.Close()
+        }
     }
     else { Write-Host "Netlogon Logging skipped due to scenario" -ForegroundColor DarkCyan }
 }
 
-Function LogManStop {
+Function Stop-EtwTrace {
     if($TraceEnabled) {
         Push-Location $TraceDir
         ForEach ($log in $LogmanOff) {
@@ -2532,35 +2764,66 @@ Function LogManStop {
     else { Write-host "ETW Tracing was not enabled" -ForegroundColor DarkCyan }
 }
 
-Function DisableNetlogonDebug {
+Function Disable-NetlogonDebug {
     if($TraceEnabled) {
-        $key = (get-item -PATH "HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon")
-        $subkey = $key.OpenSubKey("Parameters",$true)
-        # Configure Keys based on initial configuration; if the keys did not exist we are also removing the keys again. else we set the old value
-        if ([string]::IsNullOrEmpty($orgdbflag)) { $subkey.deleteValue($setDBFlag) }
-        else { $subkey.SetValue($setDBFlag,$orgdbflag,$setvaltype) }
-
-        if ([string]::IsNullOrEmpty($orgNLMaxLogSize)) { $subkey.deleteValue($setNLMaxLogSize) }
-        else { $subkey.SetValue($setNLMaxLogSize,$orgNLMaxLogSize,$setvaltype2) }
-        $key.Close()
+        $subkey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($NetlogonParamsKey, $true)
+        if ($null -eq $subkey) { return }
+        try {
+            # Restore the state captured in Enable-NetlogonDebug: original data with its original type,
+            # or delete the value if it did not exist before. Values never captured are left untouched.
+            foreach ($name in @($setDBFlag, $setNLMaxLogSize)) {
+                $org = $NetlogonOriginal[$name]
+                if ($null -eq $org) { continue }
+                if ($org.Exists) { $subkey.SetValue($name, $org.Value, $org.Kind) }
+                else             { $subkey.DeleteValue($name, $false) }
+            }
+        }
+        finally {
+            $subkey.Close()
+        }
     }
     else { Write-host "Netlogon logging was not enabled" -ForegroundColor DarkCyan }
 }
 
-Function DisableDebugEvents ($events) {
+Function Disable-DebugEventLog ($events) {
     if($TraceEnabled) {
         ForEach ($evt in $events) {
-		    $TraceLog = New-Object System.Diagnostics.Eventing.Reader.EventlogConfiguration $evt
-		    if ($TraceLog.IsEnabled -eq $true) {
-			    $TraceLog.IsEnabled = $false
-			    $TraceLog.SaveChanges()
+            # logs never touched by this run are left alone
+            $org = $EventLogOriginal[$evt]
+            if ($null -eq $org) { continue }
+            # All diagnostic logs (AD FS / DRS Tracing/Debug, CAPI2, WAP Session) are ALWAYS left disabled after a trace run,
+            # even if they were enabled before: they should only run while diagnostic tracing is actively performed
+            # (Windows default: off; the debug channels' default maximum size is huge and could fill the disk).
+            # Size and level are restored to the values captured by Enable-DebugEventLog.
+            try {
+                $TraceLog = Get-EventLogConfig $evt
+                $unchanged = (-not $TraceLog.IsEnabled) -and
+                             ($TraceLog.MaximumSizeInBytes -eq $org.MaximumSizeInBytes) -and
+                             ($TraceLog.ProviderLevel -eq $org.ProviderLevel)
+                if ($unchanged) { continue }
+
+                # 1) disable first: debug/analytic channel settings can only be changed while the log is disabled
+                if ($TraceLog.IsEnabled) {
+                    $TraceLog.IsEnabled = $false
+                    $TraceLog.SaveChanges()
+                }
+                # 2) original size (and level, if one was set)
+                $TraceLog.MaximumSizeInBytes = $org.MaximumSizeInBytes
+                if ($null -ne $org.ProviderLevel) { $TraceLog.ProviderLevel = $org.ProviderLevel }
+                $TraceLog.SaveChanges()
+                # 3) originally no level: try to remove the level again (separate step, a rejection must not stop the restore)
+                if ($null -eq $org.ProviderLevel -and $null -ne $TraceLog.ProviderLevel) {
+                    try { $TraceLog.ProviderLevel = $null; $TraceLog.SaveChanges() } catch { }
+                }
+                # the log stays disabled (see above)
             }
+            catch { Write-Host "Could not restore event log '$evt': $($_.Exception.Message)" -ForegroundColor Yellow }
         }
     }
     else { Write-host "Debug Tracing Eventlogs were not enabled" -ForegroundColor DarkCyan }
 }
 
-Function ExportEventLogs {
+Function Export-EventLogs {
 Param(
 		[parameter(Position=0)]
 		$events,
@@ -2592,10 +2855,16 @@ Param(
     Pop-Location
 }
 
-function Get-Widlogs {
+function Get-WidLogs {
     $widlog="$env:windir\WID\Log"
     $wid = $TraceDir + "\Wid"
-    #for the time being we only want to collect the error logs from wid if the cummulative size is less then 25MB was 10 initially
+    #nothing to collect if the WID log folder does not exist (avoids Get-ChildItem errors and an empty Wid folder)
+    if (-not (Test-Path -Path $widlog -PathType Container)) {
+        Write-Host "WID log folder '$widlog' not found. Skipping WID log collection." -ForegroundColor DarkCyan
+        return
+    }
+    #for the time being we only want to collect the error logs from wid if the cumulative size is less then 25MB was 10 initially
+    #(size limit keeps the data collection small; in rare cases these logs can be 1 GB and more)
     if ([math]::Round(((Get-ChildItem $widlog -Filter *.log)| Measure-Object -Property Length -sum).sum / 1Mb ,1) -le 25) {
     New-Item -ItemType directory -Path $wid -Force | Out-Null
     foreach ($file in (Get-ChildItem -Path $widlog -Filter *.log) ) {
@@ -2604,28 +2873,28 @@ function Get-Widlogs {
     }
 }
 
-Function GatherTheRest {
+Function Get-AdditionalDiagnostics {
     Push-Location $TraceDir
     ForEach ($logfile in $Filescollector) {
 		cmd.exe /c $logfile | out-null
     }
     Get-ProxySettings | out-file  $env:COMPUTERNAME-ProxySettings.txt
-    Get-CertificatesByStore MY| out-file  $env:COMPUTERNAME-Certificates-My.txt
-    Get-CertificatesByStore Root| out-file  $env:COMPUTERNAME-Certificates-Root.txt
-    Get-CertificatesByStore CA| out-file  $env:COMPUTERNAME-Certificates-CA.txt
-    Get-CertificatesByStore NTAuth| out-file  $env:COMPUTERNAME-Certificates-NTAuth.txt
-    Get-CertificatesByStore ADFSTrustedDevices| out-file  $env:COMPUTERNAME-Certificates-ADFSTrustedDevices.txt
+    Get-CertificateReport MY| out-file  $env:COMPUTERNAME-Certificates-My.txt
+    Get-CertificateReport Root| out-file  $env:COMPUTERNAME-Certificates-Root.txt
+    Get-CertificateReport CA| out-file  $env:COMPUTERNAME-Certificates-CA.txt
+    Get-CertificateReport NTAuth| out-file  $env:COMPUTERNAME-Certificates-NTAuth.txt
+    Get-CertificateReport ADFSTrustedDevices| out-file  $env:COMPUTERNAME-Certificates-ADFSTrustedDevices.txt
     
     if(!$isproxy) {
-        Get-Adfssslcertificate|foreach-object {if($_.CtlStoreName -eq "ClientAuthIssuer" ) {Get-CertificatesByStore ClientAuthIssuer| out-file $env:COMPUTERNAME-Certificates-CliAuthIssuer.txt }}
+        Get-Adfssslcertificate|foreach-object {if($_.CtlStoreName -eq "ClientAuthIssuer" ) {Get-CertificateReport ClientAuthIssuer| out-file $env:COMPUTERNAME-Certificates-CliAuthIssuer.txt }}
     
     if ( (Test-IsWID).IsWID) {
-        Get-Widlogs
+        Get-WidLogs
         Get-ADFSDBStateFromWID | out-file $env:COMPUTERNAME-ADFS-DatabaseStatus.txt 
         }
     }
     else {
-        Get-WebApplicationProxySslCertificate|foreach-object { if($_.CtlStoreName -eq "ClientAuthIssuer" ) {Get-ClientAuthIssuerCertificates| out-file $env:COMPUTERNAME-Certificates-CliAuthIssuer.txt} } 
+        Get-WebApplicationProxySslCertificate|foreach-object { if($_.CtlStoreName -eq "ClientAuthIssuer" ) {Get-CertificateReport ClientAuthIssuer| out-file $env:COMPUTERNAME-Certificates-CliAuthIssuer.txt} }
     }
     
     Get-DnsClientCache |Sort-Object -Property Entry |format-list |Out-File $env:COMPUTERNAME-DNSClient-Cache.txt
@@ -2635,34 +2904,24 @@ Function GatherTheRest {
     get-process |Sort-Object Id |Format-Table Name,Id, SessionId,WorkingSet -AutoSize |out-file $env:COMPUTERNAME-tasklist.txt
     Get-Content $env:windir\system32\drivers\etc\hosts |out-file $env:COMPUTERNAME-hosts.txt
     ((get-childitem $env:Windir\adfs\* -include *.dll,*.exe).VersionInfo |Sort-Object -Property FileVersion |Format-Table FileName, FileVersion) |out-file $env:COMPUTERNAME-ADFS-fileversions.txt
-    VerifyNetFX |format-list | out-file $env:COMPUTERNAME-DotNetFramework.txt
+    Test-NetFxConfig |format-list | out-file $env:COMPUTERNAME-DotNetFramework.txt
     Get-WindowsUpdateHTMLReport | out-file $env:COMPUTERNAME-WindowsPatches.html
 
     Pop-Location
 }
 
-function Enable-ADFSPerfcounters {
+function Get-PerfCounterCommand {
 
-Param(
-		[Parameter(Mandatory=$false)]
+    Param(
+        # Both parameters are mandatory; PowerShell enforces presence and the allowed values
+        [Parameter(Mandatory)]
         [ValidateSet("ADFSProxy", "ADFSBackend")]
-		[string]$Scenario,
+        [string]$Scenario,
 
-		[Parameter(Mandatory=$false)]
+        [Parameter(Mandatory)]
         [ValidateSet("Create", "Enable", "Disable", "Delete")]
-		[string]$Action
-		)
-
-    #sanity checks
-    if (-not $PSBoundParameters.ContainsKey('Scenario')) {
-        "Missing Parameter. You must supply a Scenario. Allowed values: ADFSProxy, ADFSBackend.";
-        break;
-    }
-
-    if (-not $PSBoundParameters.ContainsKey('Action')) {
-        "Missing Parameter. You must supply a Scenario. Allowed values: Create, Enable, Disable, Delete";
-        break;
-    }
+        [string]$Action
+    )
 
     #Action logic
     switch ($Action) {
@@ -2707,7 +2966,7 @@ Param(
     }
 }
 
-Function EnablePerfCounter {
+Function Start-PerfCounterTrace {
     if ($TraceEnabled -and $PerfCounter) {
                     
         Write-host "Enabling PerfCounter" -ForegroundColor DarkCyan
@@ -2715,28 +2974,28 @@ Function EnablePerfCounter {
         if ($isproxy) { $Scenario='ADFSProxy' } else {$Scenario='ADFSBackend' }
 
             Push-Location $TraceDir
-            cmd /c $(Enable-ADFSPerfcounters $Scenario Create) |Out-Null
-            cmd /c $(Enable-ADFSPerfcounters $Scenario Enable) |Out-Null
+            cmd /c $(Get-PerfCounterCommand $Scenario Create) |Out-Null
+            cmd /c $(Get-PerfCounterCommand $Scenario Enable) |Out-Null
 		    Pop-Location
     }
     else { Write-Host "Performance Monitoring will not be sampled due to selected scenario" -ForegroundColor DarkCyan }
 }
 
-Function DisablePerfCounter {
+Function Stop-PerfCounterTrace {
     if ($TraceEnabled -and $PerfCounter) { 
         
         Write-Host "Stopping Performance Monitoring" -ForegroundColor DarkCyan
         
         if ($isproxy) { $Scenario='ADFSProxy' } else {$Scenario='ADFSBackend' }
         Push-Location $TraceDir
-        cmd /c $(Enable-ADFSPerfcounters $Scenario Disable) |Out-Null
-        cmd /c $(Enable-ADFSPerfcounters $Scenario Delete) |Out-Null
+        cmd /c $(Get-PerfCounterCommand $Scenario Disable) |Out-Null
+        cmd /c $(Get-PerfCounterCommand $Scenario Delete) |Out-Null
         Pop-Location
     }
     else { Write-Host "Performance Monitoring was not sampled due to selected scenario" -ForegroundColor DarkCyan }
 }
 
-Function EnableNetworkTrace {
+Function Start-NetworkTrace {
     if ($TraceEnabled -and $NetTraceEnabled) {
     Write-host "Starting Network Trace" -ForegroundColor DarkCyan
     Push-Location $TraceDir
@@ -2750,18 +3009,19 @@ Function EnableNetworkTrace {
     }
 }
 
-Function DisableNetworkTrace {
+Function Stop-NetworkTrace {
     if ($TraceEnabled -and $NetTraceEnabled) {
         Write-host "Stopping Network Trace. It may take some time for the data to be flushed to disk. Please be patient`n" -ForegroundColor Yellow
         cmd /c $DisableNetworkTracer |Out-Null
     }
 }
 
-Function EnableLDAPTrace {
+Function Start-LdapTrace {
     if(!$isproxy) {
         if ($TraceEnabled -and $LdapTraceEnabled) {
         Write-host "Starting LDAP Trace" -ForegroundColor DarkCyan
         #enable per ldap tracing for: powershell/ise; wsmprovhost and the service itself
+        #(ISE stays traced: customers may configure AD FS from ISE while tracing, even though this script itself does not run in ISE)
         New-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\powershell_ise.exe' -Force | Out-Null
         New-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\powershell.exe' -Force | Out-Null
         New-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\Microsoft.IdentityServer.ServiceHost.exe' -Force | Out-Null
@@ -2776,7 +3036,7 @@ Function EnableLDAPTrace {
     }
 }
 
-Function DisableLDAPTrace {
+Function Stop-LdapTrace {
     if(!$isproxy) {
         if($TraceEnabled -and $LdapTraceEnabled) {
             Write-Host "Stopping LDAP Tracing" -ForegroundColor DarkCyan
@@ -2786,16 +3046,17 @@ Function DisableLDAPTrace {
 	    	cmd.exe /c $log |Out-Null
 	    	}
             Pop-Location
-            Remove-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\powershell_ise.exe' -Force | Out-Null
-            Remove-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\powershell.exe' -Force | Out-Null
-            Remove-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\Microsoft.IdentityServer.ServiceHost.exe' -Force | Out-Null
-            Remove-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\wsmprovhost.exe' -Force | Out-Null
+            # SilentlyContinue: during cleanup after an aborted run the keys may not have been created
+            Remove-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\powershell_ise.exe' -Force -ErrorAction SilentlyContinue | Out-Null
+            Remove-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\powershell.exe' -Force -ErrorAction SilentlyContinue | Out-Null
+            Remove-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\Microsoft.IdentityServer.ServiceHost.exe' -Force -ErrorAction SilentlyContinue | Out-Null
+            Remove-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\wsmprovhost.exe' -Force -ErrorAction SilentlyContinue | Out-Null
         }
         else { Write-host "LDAP Tracing was not enabled" -ForegroundColor DarkCyan }
     }
 }
 
-Function EnableWAPTrace {
+Function Start-WapTrace {
     if($isproxy) {
         if ($TraceEnabled -and $WAPTraceEnabled) {
             Write-host "Starting WAP Tracing" -ForegroundColor DarkCyan
@@ -2809,7 +3070,7 @@ Function EnableWAPTrace {
     }
 }
 
-Function DisableWAPTrace {
+Function Stop-WapTrace {
     if($isproxy) {
         if($TraceEnabled -and $WAPTraceEnabled) {
             Write-Host "Stopping WAP Tracing" -ForegroundColor DarkCyan
@@ -2835,27 +3096,24 @@ function  Test-KRBEncTypePolicy {
     $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($keyPath)
 
     #if policy key exists try to get the value
-    if (($key.Name)) {
-        if ($key.GetValueNames() -icontains $valueName) {
-            try {
-                [int]$EncType= $key.GetValue($valueName);
-                #close key handle when done
-                $key.Close()
-                }
-            catch { 
-                #regvalue is not defined only thing we want to do is to close key handle
-                $key.Close()
-            }  
+    if ($null -ne $key) {
+        try {
+            if ($key.GetValueNames() -icontains $valueName) {
+                try { [int]$EncType = $key.GetValue($valueName) }
+                catch { <# value is not a valid number: keep the default #> }
+            }
+        }
+        finally {
+            #always close the key handle
+            $key.Close()
         }
     }
-   
-    #desktop GPO allows to configure ETypes only and FutureFlags. if the value is greater than 0x1f in GPO we must expect that Futureflags had been set
-    #remove the futureflag from enumeration
 
-    if ($EncType -gt 31) {
-        $EncType = $EncType - 2147483616
-    }
-    #watch out if there is someone configuring the regkeys manually instead via GPO, it might be they use wrong or negative values
+    #GPO sets the etype bits (0x1-0x10) plus optionally the "Future encryption types" flags (0x7FFFFFE0).
+    #Keep only the etype bits known to the EncTypes enum. A mask (not subtraction) also handles manually set
+    #values (e.g. extra bits like 0x20 AES256-SK, or negative values); unknown bits would otherwise make the
+    #enum print a raw number instead of names.
+    $EncType = $EncType -band 0x1F
     # finally convert the value to a meaningful string and return
    return ([KrbEnum]::EnumerateKrb($EncType))
 }
@@ -2954,7 +3212,7 @@ function Get-ADFSFarmNameFromSSLBinding {
 }
 
 function Get-ServiceAccountDetails {
-    #initialize  object to store the result: gsad is the accronym of the function name ( g = get, sa = service account, d = details )
+    #initialize  object to store the result: gsad is the acronym of the function name ( g = get, sa = service account, d = details )
     $gsad = New-Object -TypeName PSObject
 
     #only execute if we are not on proxy/wap
@@ -2964,7 +3222,7 @@ function Get-ServiceAccountDetails {
             $svc = new-object System.ServiceProcess.ServiceController('adfssrv')
             $SVCACC = [ServiceConfigHelper]::GetServiceAccount($svc.Name)
         } catch {
-            $gsad | Add-Member -MemberType NoteProperty -Name "ADFS Service Account" -Value "Error: Failed to retrieve ADFS Service Account from Service Controll Manager. The AD FS Role may not be installed. Skipping Service Account checks."
+            $gsad | Add-Member -MemberType NoteProperty -Name "ADFS Service Account" -Value "Error: Failed to retrieve ADFS Service Account from Service Control Manager. The AD FS Role may not be installed. Skipping Service Account checks."
             return $gsad
         }
 
@@ -2972,8 +3230,21 @@ function Get-ServiceAccountDetails {
             #this would be unexpected as the service account is mandatory for a service to run unless someone deleted the service account from service config/registry
             $gsad | Add-Member -MemberType NoteProperty -Name "ADFS Service Account" -Value "Error: No ADFS Service Account configured. This is unexpected and could mean the service account was removed from the service configuration in Windows(Registry)."
             return $gsad
+        } elseif ($SVCACC -like '*_failed') {
+            #ServiceConfigHelper returns OpenSCManager_failed / OpenService_failed / QueryServiceConfig_failed instead of throwing
+            $gsad | Add-Member -MemberType NoteProperty -Name "ADFS Service Account" -Value "Error: Failed to retrieve ADFS Service Account from Service Control Manager ($SVCACC). The AD FS Role may not be installed. Skipping Service Account checks."
+            return $gsad
         } else {
-            $gsad | Add-Member -MemberType NoteProperty -Name "ADFS Service Account" -Value $SVCACC 
+            $gsad | Add-Member -MemberType NoteProperty -Name "ADFS Service Account" -Value $SVCACC
+        }
+
+        #Built-in or local accounts (LocalSystem, NT AUTHORITY\..., NT SERVICE\..., .\user, <COMPUTERNAME>\user) are not valid
+        #AD FS service accounts; typically the AD FS service has not been configured yet. Treat as bad account and skip LDAP queries.
+        $acctPrefix = if ($SVCACC.Contains('\')) { $SVCACC.Split('\')[0] } else { $null }
+        if ((-not $SVCACC.Contains('@') -and -not $SVCACC.Contains('\')) -or
+            ($acctPrefix -in @('NT AUTHORITY', 'NT SERVICE', '.', $env:COMPUTERNAME))) {
+            $gsad | Add-Member -MemberType NoteProperty -Name "Service Account Check" -Value "Error: The ADFS service is configured with the built-in or local account '$SVCACC'. AD FS requires a domain user account or a group Managed Service Account (gMSA). The AD FS role may not be configured yet. Skipping LDAP based Service Account checks."
+            return $gsad
         }
 
         #detect name format UPN vs Legacy
@@ -2991,7 +3262,7 @@ function Get-ServiceAccountDetails {
     [string]$att = "*"
 
     #Performing LDAP Lookup of ADFS Service Account
-    $re= LDAPQuery -filter $filter -att $att -conn $conn
+    $re= Invoke-LdapQuery -filter $filter -att $att -conn $conn
     #1st test if its a GMSA 
     $gmsa =$false
 
@@ -3028,7 +3299,7 @@ function Get-ServiceAccountDetails {
         } else {
             $gsad | Add-Member -MemberType NoteProperty -Name "ServiceAccount query failed" -value "Unable to resolve the Service Account. Use AD tools like 'setspn' or 'dsa.msc' to verify the Account exists in AD."
         }
-        # if we failed to find the account use -2 so we later dont call enum but log appropropriate message
+        # if we failed to find the account use -2 so we later dont call enum but log appropriate message
         $EncType=-2
     }
     
@@ -3054,7 +3325,7 @@ function Get-ServiceAccountDetails {
                 throw [System.Exception]::new($errMsg)
             }
             if ($null -ne $dbconfig.ConfigurationDatabaseConnectionString) {
-            $farmname = (get-servicesettingsfromdb -DBConnectionString $dbconfig.ConfigurationDatabaseConnectionString ).ServiceSettingsData.SecurityTokenService.Host.Name
+            $farmname = (Get-ServiceSettingsFromDb -DBConnectionString $dbconfig.ConfigurationDatabaseConnectionString ).ServiceSettingsData.SecurityTokenService.Host.Name
             }
         } catch {}
     }
@@ -3073,7 +3344,7 @@ function Get-ServiceAccountDetails {
     #if we dont have a hostname we cannot create the ldap connection and filter so we dont need to run the query after all
     if (!($null -eq $gconn)) {
         
-        $re= LDAPQuery -filter $filter -att $att -conn $gconn
+        $re= Invoke-LdapQuery -filter $filter -att $att -conn $gconn
 
         if ($null -eq $re -or $re.GetType().Name -ne 'SearchResponse') {
             $gsad | Add-Member -MemberType NoteProperty -Name "Duplicate SPN Check" -Value "Error: Duplicate SPN check failed. LDAP query did not return a valid SearchResponse.`r`nYou can use 'setspn.exe -f -q */$($farmname)' to query for duplicate SPN's in the forest.`r`n."
@@ -3126,30 +3397,34 @@ function Get-ServiceAccountDetails {
 
     #Finally validate that Kerberos Etype Config is sound and we have a matching config between OS and Service Account
     #some message strings
-    $RC4NotSetMsg="The Service Account is not properly configured for AES support. Starting in January 2026, RC4 encryption for kerberos is being phased out/deprecated.
-    `r`nTo prevent authentication issues it is strongly recommend configuring the ADFS Service Account for AES Support.`r`nIn Active Directory, configure the attribute 'msds-supportedencryptiontypes' for the ADFS ServiceAccount with a value of:`r`n24(decimal)" 
-    
-    $RC4NoPolicysupMsg="The ADFS service account is not configured properly. Local policy/registry for KerberosEncryptionTypes disabled RC4 support,`r`nbut the service account has not been configured for AES support.
-    `r`nThis configuration can lead to authentication failures and other erroneous behavior and MUST be corrected.
-    `r`nWe recommend configuring the ADFS Service Account for AES Support.`r`nIn Active Directory configure the attribute 'msds-supportedencryptiontypes' for the ADFS ServiceAccount with a value of:`r`n24(decimal)" 
+    # Background: since the 2026 Kerberos hardening (CVE-2026-20833; enforcement from April 2026, final from July 2026)
+    # domain controllers use AES only for accounts without msDS-SupportedEncryptionTypes and issue RC4 tickets only
+    # when an account is explicitly configured for RC4. The DC side (DefaultDomainSupportedEncTypes etc.) is not queried.
+    $AesRecommendation = "Recommendation: set the attribute 'msds-supportedencryptiontypes' of the ADFS service account to 24 (0x18, AES only).`r`nUse 0x24 (RC4 with AES session keys) only as a last resort if RC4 is still required."
+
+    # used when the common encryption types contain no AES (RC4 or weaker will be used); both lists are shown in the lines above
+    $RC4NotSetMsg = "Kerberos tickets for AD FS will use RC4: the service account and the local Kerberos policy have no AES encryption type in common.`r`nRC4 is insecure (Kerberoasting) and is only issued because it is explicitly configured.`r`n" + $AesRecommendation
+
+    # used when the service account is explicitly RC4-only but the local policy does not allow RC4
+    $RC4NoPolicysupMsg = "The ADFS service account is explicitly configured for RC4 only, but the local Kerberos policy does not allow RC4.`r`nKerberos authentication to the ADFS service will fail.`r`n" + $AesRecommendation
     
     #get KrbConfig from OS Policy
     $HostKrbCfg = Test-KRBEncTypePolicy 
 
     #theoretically this cannot be null unless the module failed
     if (!($null -eq $HostKrbCfg)) {
-         $gsad | Add-Member -MemberType NoteProperty -Name "KrbEtype from OS (Policy)" -Value $($HostKrbCfg -join " | ") 
+         $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType from OS (Policy)" -Value $($HostKrbCfg -join " | ") 
     }
 
-    #check etypes from ServiceAccountQuery if not set or explicitly 0 default to RC4
+    #check etypes from ServiceAccountQuery: not set or explicitly 0 --> AES (default of DCs with the 2026 Kerberos updates)
     #if we failed to find service account previously..skip etype config evaluation
 
-    switch ($EncType) {   
-        0  { $SvcKrbCfg = "RC4_HMAC"; 
-             $gsad | Add-Member -MemberType NoteProperty -Name "KrbEtype from ServiceAccount" -Value "explicitly set to 0. After April 2026 defaults to AES-Sha1. On unpatched/legacy DCs defaults to RC4_HMAC"  
-           } 
-        -1 { $SvcKrbCfg = "RC4_HMAC";
-             $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType from ServiceAccount" -Value "not configured. After April 2026 defaults to AES-Sha1. On unpatched/legacy DCs defaults to RC4_HMAC"  
+    switch ($EncType) {
+        0  { $SvcKrbCfg = 'AES128_CTS_HMAC_SHA1_96','AES256_CTS_HMAC_SHA1_96'
+             $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType from ServiceAccount" -Value ("explicitly set to 0 (handled like not configured). Domain controllers with the 2026 Kerberos updates use AES only (AES128 | AES256); unpatched DCs may still use RC4.`r`n" + $AesRecommendation)
+           }
+        -1 { $SvcKrbCfg = 'AES128_CTS_HMAC_SHA1_96','AES256_CTS_HMAC_SHA1_96'
+             $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType from ServiceAccount" -Value ("not configured. Domain controllers with the 2026 Kerberos updates use AES only (AES128 | AES256); unpatched DCs may still use RC4.`r`n" + $AesRecommendation)
            }
         -2 { #we failed to find service account previously..nothing to evaluate here
              $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType from ServiceAccount" -Value "Failed to enumerate ServiceAccount"  
@@ -3159,45 +3434,53 @@ function Get-ServiceAccountDetails {
                 } 
     }
 
-    if (!($null -eq $HostKrbCfg) -and !($null -eq $SvcKrbCfg)) {
-        $commonItems = [System.Linq.Enumerable]::Intersect(
-                       [System.Collections.Generic.List[object]]@($SvcKrbCfg),
-                       [System.Collections.Generic.List[object]]@($HostKrbCfg)
-                       )
-    }
-    
-    #we have intersection and AES is listed --> AES is used
-    if ($commonItems.Count -gt 0 -and $commonItems -like "*AES*") {
-        $gsad | Add-Member -MemberType NoteProperty -Name "Kerberos EncryptionType expected" -Value "AES"
+    #encryption types supported by both the OS policy and the service account (plain array, so .Count is reliable)
+    $commonItems = @($SvcKrbCfg | Where-Object { $HostKrbCfg -contains $_ })
 
-    #we have intersection but not AES but RC4 or maybe even weaker ..log warning and recommend AES
-    } elseif ( $commonItems.Count -gt 0 -and ($commonItems -notlike "*AES*") ) {
-        $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType expected" -Value "RC4"
-        $gsad | Add-Member -MemberType NoteProperty -Name "Warning" -Value $RC4NotSetMsg
-    
-    #no intersection at all. This does not look good and auth will break . log error
-    } elseif ( $null -eq $commonItems.Count -and ($SvcKrbCfg -like "*RC4*") -and ($HostKrbCfg -notlike "*RC4*") ) {
-        $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType expected" -Value "RC4"
-        $gsad | Add-Member -MemberType NoteProperty -Name "Error" -Value $RC4NoPolicysupMsg
-
-    #we should only get here if we have no Service Account queried (notFound/NotExisting)
-    }  else  {
+    #service account (or OS policy) could not be evaluated earlier (notFound/NotExisting)
+    if ($null -eq $SvcKrbCfg -or $null -eq $HostKrbCfg) {
         $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType expected" -Value "Cannot predict KrbEType usage. A previous query failed"
 
+    #no common encryption type at all: Kerberos authentication will fail. log error
+    } elseif ($commonItems.Count -eq 0) {
+        if (($SvcKrbCfg -match 'RC4') -and -not ($HostKrbCfg -match 'RC4')) {
+            #account RC4 only, but the local policy disabled RC4
+            $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType expected" -Value "RC4"
+            $gsad | Add-Member -MemberType NoteProperty -Name "Error" -Value $RC4NoPolicysupMsg
+        } else {
+            #any other combination without overlap (e.g. account AES only, local policy RC4 only)
+            $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType expected" -Value "None (no common encryption type)"
+            $gsad | Add-Member -MemberType NoteProperty -Name "Error" -Value "The ADFS service account and the local Kerberos policy have no encryption type in common. Kerberos authentication to the ADFS service will fail.`r`nAlign the attribute 'msds-supportedencryptiontypes' of the service account and the policy 'Network security: Configure encryption types allowed for Kerberos'; AES is recommended."
+        }
+
+    #common encryption types include AES --> AES is used
+    } elseif ($commonItems -match 'AES') {
+        $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType expected" -Value "AES"
+
+        #AES is used, but RC4/DES is still enabled on the service account --> educate: deprecated, remove it
+        $weak = @($SvcKrbCfg | Where-Object { $_ -match '^(RC4|DES)' })
+        if ($weak.Count -gt 0) {
+            $gsad | Add-Member -MemberType NoteProperty -Name "Notice" -Value ([string]::Format("{0} is still enabled on the ADFS service account.`r`nAES is used here, but RC4 and DES are deprecated and considered insecure (Kerberoasting); since the 2026 Kerberos hardening (CVE-2026-20833) RC4 is only issued when explicitly configured.`r`nRemove them from the configuration: set the attribute 'msds-supportedencryptiontypes' of the ADFS service account to 24 (0x18, AES only).", ($weak -join ' | ')))
+        }
+
+    #common encryption types but no AES (RC4 or even weaker) --> log warning and recommend AES
+    } else {
+        $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType expected" -Value "RC4"
+        $gsad | Add-Member -MemberType NoteProperty -Name "Warning" -Value $RC4NotSetMsg
     }
    }
 
    Return $gsad
 }
 
-Function GetADFSConfig {
+Function Get-ADFSConfig {
     
     Push-Location $TraceDir
     if ($isproxy) { # ADFS proxy 2012
 	    if ($WinVer -eq [Version]"6.2.9200" ) {
 		    Get-AdfsProxyProperties | format-list * | Out-file "Get-AdfsProxyProperties.txt"
 	    }
-	    else { # ADFS 2012 R2 or ADFS 2016 or 2019
+	    else { # Web Application Proxy 2012 R2 and later
 		    Get-WebApplicationProxyApplication | format-list * | Out-file "Get-WebApplicationProxyApplication.txt"
 		    Get-WebApplicationProxyAvailableADFSRelyingParty | format-list * | Out-file "Get-WebApplicationProxyAvailableADFSRelyingParty.txt"
 		    Get-WebApplicationProxyConfiguration | format-list * | Out-file "Get-WebApplicationProxyConfiguration.txt"
@@ -3216,7 +3499,7 @@ Function GetADFSConfig {
 	        Get-AdfsClaimsProviderTrust | format-list * | Out-file "Get-AdfsClaimsProviderTrust.txt"
 	        Get-AdfsEndpoint | format-list * | Out-file "Get-AdfsEndpoint.txt"
 	        Get-AdfsProperties | format-list * | Out-file "Get-AdfsProperties.txt"
-            Test-WiaSupportedUseragents | format-list * | Out-file "Get-ADFSproperties.txt" -Append
+            Test-WiaSupportedUserAgents | format-list * | Out-file "Get-ADFSproperties.txt" -Append
 	        Get-AdfsRelyingPartyTrust | format-list * | Out-file "Get-AdfsRelyingPartyTrust.txt"
         }
 
@@ -3254,9 +3537,9 @@ Function GetADFSConfig {
             Get-AdfsRelyingPartyWebTheme | format-list * | Out-file "Get-AdfsRelyingPartyWebTheme.txt"
         }
             copy-item -path "$env:windir\ADFS\Microsoft.IdentityServer.ServiceHost.Exe.Config" -Destination $TraceDir
-            Get-ADFSAzureMfaAdapterconfig |format-list | Out-file "Get-ADFSAzureMfaAdapterconfig.txt"
+            Get-ADFSAzureMfaAdapterConfig |format-list | Out-file "Get-ADFSAzureMfaAdapterconfig.txt"
 
-            ##comming soon: WHFB Cert Trust Informations
+            ##coming soon: WHFB Cert Trust Information
         
             if ($WinVer -ge [Version]"10.0.17763") { #ADFS command specific to ADFS 2019+
             if((Get-AdfsSyncProperties).Role -eq 'PrimaryComputer') {
@@ -3280,46 +3563,59 @@ Function GetADFSConfig {
 		    Get-AdfsWebTheme | format-list * | Out-file "Get-AdfsWebTheme.txt"
             copy-item -path "$env:windir\ADFS\Microsoft.IdentityServer.ServiceHost.Exe.Config" -Destination $TraceDir
 	}
-	elseif ($WinVer -eq [Version]"6.2.9200") { # No specific cmdlets for this version 
-        }
     }
     Pop-Location
 }
 
-Function EndOfCollection {
-    $date = get-date -Format yyyy-dd-MM_hh-mm
+Function Complete-Collection {
+    $date = get-date -Format yyyy-MM-dd_HH-mm
     $computername = (Get-Childitem env:computername).value
     $zip = $computername + "_ADFS_traces_"+$date
     $datafile = "$(Join-Path -Path $path -ChildPath $zip).zip"
     Stop-Transcript |Out-Null
     Write-host "Creating Archive File" -ForegroundColor Green
 
-    [System.IO.Compression.ZipFile]::CreateFromDirectory($TraceDir, $datafile)
+    $zipCreated = $false
+    try {
+        [System.IO.Compression.ZipFile]::CreateFromDirectory($TraceDir, $datafile)
+        $zipCreated = Test-Path -Path $datafile -PathType Leaf
+    }
+    catch {
+        Write-host "Creating the archive failed: $($_.Exception.Message)" -ForegroundColor Red
+    }
 
-    Write-host "Archive File created in $datafile" -ForegroundColor Green
-
-    # Cleanup the Temporary Folder (if error retain the temp files)
-    if(Test-Path -Path $Path) {
-		Write-host "Removing Temporary Files" -ForegroundColor Green
-		Remove-Item -Path $TraceDir -Force -Recurse | Out-Null
+    # Remove the temporary folder only if the archive really exists; otherwise keep the collected data
+    if ($zipCreated) {
+        Write-host "Archive File created in $datafile" -ForegroundColor Green
+        Write-host "Removing Temporary Files" -ForegroundColor Green
+        Remove-Item -Path $TraceDir -Force -Recurse | Out-Null
     }
     else {
-		Write-host "The Archive could not be created. Keeping Temporary Folder $TraceDir" -ForegroundColor Yellow
-		New-Item -ItemType directory -Path $Path -Force | Out-Null
+        Write-host "The Archive could not be created. Keeping Temporary Folder $TraceDir" -ForegroundColor Yellow
     }
 }
 
-Function GetDRSConfig {
+Function Get-DRSConfig {
     if ((-Not $isproxy) -And ($WinVer -gt [Version]"6.2.9200"))	{
 		Push-Location $TraceDir
 		Get-AdfsDeviceRegistrationUpnSuffix | format-list * | Out-file "Get-AdfsDeviceRegistrationUpnSuffix.txt"
 		Try { $drs= Get-AdfsDeviceRegistration; $drs| Out-file "Get-AdfsDeviceRegistration.txt" }  Catch { $_.Exception.Message | Out-file "Get-AdfsDeviceRegistration.txt" }
 
-            $dse = (New-Object System.DirectoryServices.DirectoryEntry("LDAP://"+(Get-WmiObject -Class Win32_ComputerSystem).Domain+"/RootDSE"))
-            $conn= $dse.dnsHostName
+            # Locate the computer's AD domain and a DC via .NET (DC locator) instead of WMI
+            $conn = $null
+            try {
+                $adDomain = [System.DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain()
+                $conn     = $adDomain.FindDomainController().Name
+            } catch {
+                "DRS Service Object search skipped: computer is not domain-joined or no domain controller could be located. Details: " + $_.Exception.Message | Out-File Get-AdfsDeviceRegistration.txt -Append
+            }
+
+          if ($conn) {
+            $dse = New-Object System.DirectoryServices.DirectoryEntry("LDAP://$conn/RootDSE")
             $basednq = "CN=DeviceRegistrationService,CN=Device Registration Services,CN=Device Registration Configuration,CN=Services," +$dse.configurationNamingContext
             $filter= "(objectClass=*)"
-            $re= LDAPQuery -filter $filter -att $att -conn $conn -basedn $basednq
+            [string]$att = "*"
+            $re= Invoke-LdapQuery -filter $filter -att $att -conn $conn -basedn $basednq
             if($re.GetType().Name -eq 'SearchResponse') {
              $DScloudissuerpubliccert = new-object System.Security.Cryptography.X509Certificates.X509Certificate2
               $DSissuerpubliccert = new-object System.Security.Cryptography.X509Certificates.X509Certificate2
@@ -3330,12 +3626,13 @@ Function GetDRSConfig {
               "`nDRS Onprem Issuer Certificate`nThumbprint:"+ $DSissuerpubliccert.Thumbprint + "`nIssuer:" +$DSissuerpubliccert.Issuer |Out-File Get-AdfsDeviceRegistration.txt -Append
 		    }
             else { "DRS Service Object search failed: "+$re.Message |Out-File Get-AdfsDeviceRegistration.txt -Append }
+          }
 
 		pop-location
 	}
 }
 
-function netfxversion {
+function Get-NetFxVersion {
     $fx=[PSCustomObject]@{};
     $fx| Add-Member -MemberType NoteProperty -Name 'Release' -Value ((Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full").Release)
     foreach ($fxver in ($fxversions.GetEnumerator() | Sort-Object -Property Value )) { 
@@ -3351,7 +3648,7 @@ function netfxversion {
   return $fx
 }
 
-function VerifyNetFX {
+function Test-NetFxConfig {
     $nfx = [PSCustomObject]@{}
     $cSP = [Net.ServicePointManager]::SecurityProtocol
     $SUSC= switch ((get-itemproperty -PATH "HKLM:\SOFTWARE\Microsoft\.NETFramework\v4.0.30319").SchUseStrongCrypto)
@@ -3359,7 +3656,7 @@ function VerifyNetFX {
     $SDTV= switch ((get-itemproperty -PATH "HKLM:\SOFTWARE\Microsoft\.NETFramework\v4.0.30319").SystemDefaultTlsVersions)
     {   $null {"not configured"} 0 {" explicitly disabled by registry value (0)"} 1 {"explicitly enabled by registry"}  }
 
-    $fxr = netfxversion
+    $fxr = Get-NetFxVersion
 
 $nfx | Add-Member -MemberType NoteProperty -Name '.Net-Release' -Value ([String]::Format([CultureInfo]::InvariantCulture, "{0} {1} is {2}.", $fxr.Release,$fxr.Version,$fxr.Lifecyclestate))
     if (($cSP -split ', ' ) -contains 'TLS12' -or ($cSP -split ', ' ) -contains 'SystemDefault') {
@@ -3489,6 +3786,15 @@ return $htmlTemplate
 ##########################################################################
 #region Execution
 
+# PowerShell ISE is not supported (no [Console]::ReadKey, deprecated host). VS Code and the PowerShell console are supported.
+if ($Host.Name -eq 'Windows PowerShell ISE Host' -or $null -ne $psISE) {
+    Write-Host "PowerShell ISE is not supported. Please run this script from an elevated PowerShell console (powershell.exe) or from VS Code." -ForegroundColor Red
+    exit 1
+}
+
+# Write all Out-File output as UTF-8 (Windows PowerShell 5.1 defaults to UTF-16: twice the size, awkward for tools).
+# Script-scoped: does not change the defaults of the calling PowerShell session.
+$PSDefaultParameterValues = @{ 'Out-File:Encoding' = 'utf8' }
 
 # EULA check - verify acceptance before proceeding
 if ($AcceptEula) {
@@ -3504,11 +3810,11 @@ elseif (!(Test-EULAAccepted)) {
     }
 }
 
-if ((IsAdminAccount) -AND (IsServerOS)){
+if ((Test-IsAdmin) -AND (Test-IsServerOS)){
 Write-host "`n`n`n`n`n`n`nEULA accepted. Resuming execution" -ForegroundColor Green
 $isProxy = Test-IsWAPInstalled
 if ([string]::IsNullOrEmpty($Path)) {
-    $RunProp = RunDialog
+    $RunProp = Show-RunDialog
     $Path = $RunProp.Path.ToString()
     $TraceEnabled = $RunProp.TraceEnabled
     $NetTraceEnabled = $RunProp.NetTraceEnabled
@@ -3517,7 +3823,7 @@ if ([string]::IsNullOrEmpty($Path)) {
     $LdapTraceEnabled= $RunProp.LdapTraceEnabled
     $WAPTraceEnabled= $RunProp.WAPTraceEnabled
 }
-elseif (![string]::IsNullOrEmpty($Path)) {
+else {
     if($Tracing.IsPresent -eq $false){ $TraceEnabled=$false;$NetTraceEnabled=$false;$PerfCounter=$false;$LdapTraceEnabled=$false;$ConfigOnly=$true;$WAPTraceEnabled=$false }
     else {
         $TraceEnabled=$true;
@@ -3540,11 +3846,12 @@ else {
 $FEL=$Global:FormatEnumerationLimit  ##secure current EnumLimit.Script should revert to this value at the end of execution
 $Global:FormatEnumerationLimit=-1
 
-$TraceDir = $Path +"\temporary"
+# unique temporary folder per run: never reuses stale data from an aborted run and never deletes a folder of the user
+$TraceDir = Join-Path -Path $Path -ChildPath ("temporary_" + (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'))
 # Save execution output to file
 Write-host "Creating Temporary Folder" -ForegroundColor DarkCyan
 New-Item -ItemType directory -Path $TraceDir -Force | Out-Null
-if($PSVersionTable.PSVersion -le [Version]'4.0') { Start-Transcript -Path "$TraceDir\transscript_output.txt" -Append |out-null} else { Start-Transcript -Path "$TraceDir\transscript_output.txt" -Append -IncludeInvocationHeader |out-null}
+if($PSVersionTable.PSVersion -le [Version]'4.0') { Start-Transcript -Path "$TraceDir\transcript_output.txt" -Append |out-null} else { Start-Transcript -Path "$TraceDir\transcript_output.txt" -Append -IncludeInvocationHeader |out-null}
 Write-Host "Script version             : "  -ForegroundColor DarkCyan -NoNewline; Write-Host "$($scriptversion)" -ForegroundColor Yellow;
 Write-Host "Debug logs will be saved in: "  -ForegroundColor DarkCyan -NoNewline; Write-Host "$($Path)" -ForegroundColor Yellow;
 Write-Host "Options selected:  TracingEnabled:"$TraceEnabled "NetworkTrace:" $NetTraceEnabled " ConfigOnly:" $ConfigOnly " PerfCounter:" $PerfCounter " LDAPTrace:" $LdapTraceEnabled "WAPTrace:" $WAPTraceEnabled -ForegroundColor DarkCyan
@@ -3552,76 +3859,82 @@ Write-Host "Options selected:  TracingEnabled:"$TraceEnabled "NetworkTrace:" $Ne
 Write-Progress -Activity "Preparation" -Status 'Setup Data Directory' -percentcomplete 5
 
 if ($TraceEnabled) {
-$MessageTitle = "Initialization completed`n"
-$MessageIse = "Data Collection is ready to start.`nPrepare other computers to start collecting data.`n`nWhen ready, Click OK to start the collection...`n"
-$MessageC = "`nData Collection is ready to start.`nPrepare other computers to start collecting data.`n`nWhen ready, press CTRL+Y to start the collection...`n"
-Pause $MessageIse $MessageTitle $MessageC
+Wait-UserKeyPress "`nData Collection is ready to start.`nPrepare other computers to start collecting data.`n`nWhen ready, press CTRL+Y to start the collection...`n"
 }
 
 Write-Host "Tracing started. Current UTC time: "-ForegroundColor DarkCyan -NoNewline; Write-Host "$([DateTime]::UtcNow)" -ForegroundColor Yellow
 Write-Host "Timezone: " -ForegroundColor DarkCyan -NoNewline; Write-Host "$([System.TimeZoneInfo]::Local.DisplayName)" -ForegroundColor Yellow
 
 Write-Progress -Activity "Gathering Configuration Data" -Status 'Getting ADFS Configuration' -percentcomplete 7
-    GetADFSConfig
-    GetDRSConfig
-    Clear-DnsClientCache
+    Get-ADFSConfig
+    Get-DRSConfig
+    # Runtime tracing only: clear the DNS client cache so the cache export at the end shows only lookups made during the repro.
+    # In configuration-only mode the existing cache is kept and exported unchanged (useful for post-mortem analysis).
+    if ($TraceEnabled) { Clear-DnsClientCache }
 
 
 Write-Progress -Activity "Enable Logging" -Status 'Eventlogs' -percentcomplete 15
 $starttime = (get-date)
 
-Write-host "Configuring Event Logging" -ForegroundColor DarkCyan
-if ($isproxy) 	{ EnableDebugEvents $WAPDebugEvents  }
-else 			{ EnableDebugEvents $ADFSDebugEvents }
+# Everything that changes the system runs inside try; the finally block ALWAYS stops/restores it again,
+# also when an error occurs or the user presses Ctrl+C. (A killed process or a closed console window cannot be caught.)
+try {
+    Write-host "Configuring Event Logging" -ForegroundColor DarkCyan
+    if ($isproxy) 	{ Enable-DebugEventLog $WAPDebugEvents  }
+    else 			{ Enable-DebugEventLog $ADFSDebugEvents }
 
-Write-Progress -Activity "Enable Logging" -Status 'Netlogon Debug Logging' -percentcomplete 30
-EnableNetlogonDebug
+    Write-Progress -Activity "Enable Logging" -Status 'Netlogon Debug Logging' -percentcomplete 30
+    Enable-NetlogonDebug
 
-Write-Progress -Activity "Enable Logging" -Status 'Additional ETL Logging' -percentcomplete 40
-LogManStart
-EnableNetworkTrace
-EnablePerfCounter
-EnableLDAPTrace
-EnableWAPTrace
+    Write-Progress -Activity "Enable Logging" -Status 'Additional ETL Logging' -percentcomplete 40
+    Start-EtwTrace
+    Start-NetworkTrace
+    Start-PerfCounterTrace
+    Start-LdapTrace
+    Start-WapTrace
 
-if($TraceEnabled) {
-Write-Progress -Activity "Ready for Repro" -Status 'Waiting for Repro' -percentcomplete 50
-$MessageTitle = "Data Collection Running"
-$MessageIse = "Data Collection is currently running`nProceed reproducing the problem now or`n`nPress OK to stop the collection...`n"
-$MessageC = "Data Collection is currently running`nProceed reproducing the problem now or `n`nPress CTRL+Y to stop the collection...`n"
-Pause $MessageIse $MessageTitle $MessageC
+    if($TraceEnabled) {
+        Write-Progress -Activity "Ready for Repro" -Status 'Waiting for Repro' -percentcomplete 50
+        Wait-UserKeyPress "Data Collection is currently running`nProceed reproducing the problem now or `n`nPress CTRL+Y to stop the collection...`n"
+    }
+}
+finally {
+    # each step on its own: one failing step must not prevent the others
+    $cleanupSteps = [ordered]@{
+        'Restore event logs'      = { if ($isproxy) { Disable-DebugEventLog $WAPDebugEvents } else { Disable-DebugEventLog $ADFSDebugEvents } }
+        'Stop ETW traces'         = { Stop-EtwTrace }
+        'Stop network trace'      = { Stop-NetworkTrace }
+        'Stop performance trace'  = { Stop-PerfCounterTrace }
+        'Restore Netlogon logging'= { Disable-NetlogonDebug }
+        'Stop LDAP trace'         = { Stop-LdapTrace }
+        'Stop WAP trace'          = { Stop-WapTrace }
+    }
+    Write-Progress -Activity "Collecting" -Status 'Stop tracing and restore settings' -percentcomplete 55
+    foreach ($step in $cleanupSteps.GetEnumerator()) {
+        try { & $step.Value }
+        catch { Write-Host "Cleanup step '$($step.Key)' failed: $($_.Exception.Message)" -ForegroundColor Yellow }
+    }
 }
 
-Write-Progress -Activity "Collecting" -Status 'Stop Event logging' -percentcomplete 55
-if ($isproxy) 	{ DisableDebugEvents $WAPDebugEvents }
-else 			{ DisableDebugEvents $ADFSDebugEvents }
-
-Write-Progress -Activity "Collecting" -Status 'Stop additional logs' -percentcomplete 65
-    LogManStop
-    DisableNetworkTrace
-    DisablePerfCounter
-    DisableNetlogonDebug
-    DisableLDAPTrace
-    DisableWAPTrace
-
 Write-Progress -Activity "Collecting" -Status 'Getting otherlogs' -percentcomplete 70
-GatherTheRest
+Get-AdditionalDiagnostics
 
 Write-Host "Tracing ended. Current UTC time: " -ForegroundColor DarkCyan -NoNewline; Write-host "$([DateTime]::UtcNow)" -ForegroundColor Yellow
 Write-Progress -Activity "Collecting" -Status 'Exporting Eventlogs' -percentcomplete 85
 [int]$endtimeinmsec= (New-TimeSpan -start $starttime -end (get-date).AddMinutes(5)).TotalMilliseconds
 
-if ($isproxy) 	{ ExportEventLogs $WAPExportEvents $endtimeinmsec }
-else 			{ ExportEventLogs $ADFSExportEvents $endtimeinmsec }
+if ($isproxy) 	{ Export-EventLogs $WAPExportEvents $endtimeinmsec }
+else 			{ Export-EventLogs $ADFSExportEvents $endtimeinmsec }
 $Global:FormatEnumerationLimit=$FEL
 Write-Progress -Activity "Saving" -Status 'Compressing Files - This may take some moments to complete' -percentcomplete 95
 Write-host "Almost done. We are compressing all Files. Please wait" -ForegroundColor Green
-EndOfCollection
+Complete-Collection
 
 }
 else {
-if (-not (IsAdminAccount)) { Write-Host "You do not have Administrator rights! Please re-run this script as an Administrator!" -ForegroundColor Red }
-if (-not (IsServerOS))     { Write-Host "This script must be run on a Windows Server OS!" -ForegroundColor Red }
-Break
+if (-not (Test-IsAdmin)) { Write-Host "You do not have Administrator rights! Please re-run this script as an Administrator!" -ForegroundColor Red }
+if (-not (Test-IsServerOS))     { Write-Host "This script must be run on a Windows Server OS!" -ForegroundColor Red }
+# clean end: nothing else would run after this point; exit code 1 tells callers/automation that the script refused to run
+exit 1
 }
 #endregion
