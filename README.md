@@ -145,6 +145,7 @@ When the scripts finished, you can upload the compressed file to the workspace p
 | schannel.etl | schannel (TLS/SSL provider) debug file in a binary format |
 | ldap.etl | LDAP debug tracing file in a binary format |
 | wap_trace.etl | Web Application Core debug tracing in a binary format|
+| ADFS-ServiceStatus.txt | state of the AD FS service (adfssrv) and the role of the node (primary or secondary). If the service is not running, the AD FS configuration and device registration cmdlets are skipped and this file says so |
 | Get-AdfsAccessControlPolicy.txt | contains list of all Access Control Policies currently defined in ADFS |
 | Get-AdfsAdditionalAuthenticationRule.txt | Contains details of global MFA claim Rules if configured |
 | Get-AdfsApplicationGroup.txt | summary of configured OAUTH2/OpenID application groups |

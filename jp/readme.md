@@ -130,6 +130,7 @@ Zip ファイルダウンロードするには、緑色の「code」ボタンを
 | schannel.etl | Schannel (TLS/SSL プロバイダー) デバッグ ファイル (バイナリ形式) |
 | ldap.etl | LDAP デバッグ トレース ファイル (バイナリ形式) |
 | wap_trace.etl | Web アプリケーションのコア デバッグ トレース (バイナリ形式) |
+| ADFS-ServiceStatus.txt | AD FS サービス (adfssrv) の状態とノードの役割 (プライマリまたはセカンダリ)。サービスが実行されていない場合、AD FS 構成およびデバイス登録のコマンドレットは実行されず、その旨がこのファイルに記載されます |
 | Get-AdfsAccessControlPolicy.txt | 現在定義されているすべてのアクセス制御ポリシーの一覧 |
 | Get-AdfsAdditionalAuthenticationRule.txt | グローバル MFA クレーム ルールの詳細 (構成されている場合) |
 | Get-AdfsApplicationGroup.txt | 構成済み OAuth 2.0 および OpenID Connect アプリケーション グループの概要 |

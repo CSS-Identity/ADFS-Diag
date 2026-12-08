@@ -342,7 +342,7 @@ Add-Type -TypeDefinition @"
 
 #region Parameters
 [Version]$WinVer = [System.Environment]::OSVersion.Version
-$scriptversion = "v26.06"
+$scriptversion = "v26.12"
 
 #Event logs
 $ADFSDebugEvents = "Microsoft-Windows-CAPI2/Operational","AD FS Tracing/Debug","Device Registration Service Tracing/Debug"
@@ -370,6 +370,11 @@ $NetlogonOriginal  = @{}
 # Event log configuration (IsEnabled, MaximumSizeInBytes, ProviderLevel) before the run, per log name.
 # Captured by Enable-DebugEventLog right before a log is changed, restored by Disable-DebugEventLog.
 $EventLogOriginal  = @{}
+
+# LDAP client tracing: per-process subkeys (relative to HKLM), created by Start-LdapTrace and always removed by Stop-LdapTrace.
+# These keys do not exist by default and are only set for troubleshooting, so keys left over from earlier work are removed as well.
+$LdapTraceKey       = 'SYSTEM\CurrentControlSet\Services\ldap\Tracing'
+$LdapTraceProcesses = @('powershell_ise.exe', 'powershell.exe', 'pwsh.exe', 'Microsoft.IdentityServer.ServiceHost.exe', 'wsmprovhost.exe')
 
 #ETW Trace providers for SSL,kerberos,ntlm,http.sys
 $LogmanOn = 'logman.exe create trace "schannel" -ow -o .\schannel.etl -p {37D2C3CD-C5D4-4587-8531-4696C44244C8} 0xffffffffffffffff 0xff -nb 16 16 -bs 1024 -mode Circular -f bincirc -max 1024 -ets',`
@@ -473,6 +478,8 @@ $fxversions = @{
         ".NET Framework 4.8 (other OS)"         = 528049
         ".NET Framework 4.8.1 (Win11 2022)"     = 533320
         ".NET Framework 4.8.1 (other OS)"       = 533325
+        ".NET Framework 4.8.1 (Win11 2025)"     = 533509
+        ".NET Framework 4.8.1 (Win11 26300)"    = 534296
 }
 
 #endregion
@@ -1365,24 +1372,19 @@ function New-TextBlockPanel {
 #endregion
 
 #region EULA
-$EULARegPath = "HKCU:\Software\Microsoft\CESDiagnosticTools"
+$EULARegPath = 'Software\Microsoft\CESDiagnosticTools'   # relative to HKCU
 $EULARegName = "AdfsEULAAccept"
 
 function Test-EULAAccepted {
-    try {
-        $val = Get-ItemPropertyValue -Path $EULARegPath -Name $EULARegName -ErrorAction Stop
-        return [bool]$val
-    } catch {
-        return $false
-    }
+    $val = Get-RegistryValue -Hive ([Microsoft.Win32.Registry]::CurrentUser) -SubKey $EULARegPath -Name $EULARegName
+    return ($null -ne $val -and [int]$val -ne 0)
 }
 
 function Set-EULAAccepted {
     param([bool]$Accepted)
-    if (!(Test-Path $EULARegPath)) {
-        New-Item -Path $EULARegPath -Force | Out-Null
-    }
-    Set-ItemProperty -Path $EULARegPath -Name $EULARegName -Value ([int]$Accepted) -Type DWord
+    #CreateSubKey creates the key if needed, or opens the existing one
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($EULARegPath)
+    try { $key.SetValue($EULARegName, [int]$Accepted, [Microsoft.Win32.RegistryValueKind]::DWord) } finally { $key.Dispose() }
 }
 
 function Show-EULADialog {
@@ -2030,9 +2032,18 @@ if ($Window.Tag -eq "OK") {
     }
 }
 else {
-    Write-Host "Script was canceled by User" -ForegroundColor Red
-    exit
+    Exit-Script -Message "Script was canceled by User" -Code 0
 }
+}
+
+Function Exit-Script {
+    # Shows the message(s) and waits for a key before exiting, so the text stays readable when the
+    # script was started with "Run with PowerShell" (the window closes on exit). No console (redirected input) --> no wait.
+    param([string[]]$Message, [int]$Code = 1)
+    foreach ($m in $Message) { Write-Host $m -ForegroundColor Red }
+    Write-Host "Press any key to exit." -ForegroundColor Yellow
+    try { [void][Console]::ReadKey($true) } catch { }
+    exit $Code
 }
 
 Function Wait-UserKeyPress { param([String]$Message)
@@ -2043,16 +2054,26 @@ Function Wait-UserKeyPress { param([String]$Message)
 #endregion
 ##########################################################################
 #region Functions
+Function Get-RegistryValue {
+    # Reads one registry value with the .NET registry API. Missing key or value --> $null (no error).
+    param(
+        [Microsoft.Win32.RegistryKey]$Hive = [Microsoft.Win32.Registry]::LocalMachine,
+        [string]$SubKey,
+        [string]$Name
+    )
+    $key = $Hive.OpenSubKey($SubKey)
+    if ($null -eq $key) { return $null }
+    try { return $key.GetValue($Name) } finally { $key.Dispose() }
+}
+
 Function Test-IsAdmin {
     return ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
 Function Test-IsServerOS {
-    $regkey = "HKLM:SYSTEM\CurrentControlSet\Control\ProductOptions"
-    $name = "ProductType"
-    $regkeyvalue = Get-ItemProperty -Path $regkey -Name $name -ErrorAction Ignore
+    $productType = Get-RegistryValue -SubKey 'SYSTEM\CurrentControlSet\Control\ProductOptions' -Name 'ProductType'
     #return value can be "WinNT" for client OS, "ServerNT" for server OS and "LanmanNT" for domain controllers. We consider both ServerNT and LanmanNT as Server OS
-    return $regkeyvalue.ProductType -ne 'WinNT'
+    return $productType -ne 'WinNT'
 }
 
 function Test-IsWAPInstalled {
@@ -2060,6 +2081,11 @@ function Test-IsWAPInstalled {
     $result = $false
     $result = ((Get-WindowsFeature -name ADFS-Proxy).Installed -or (Get-WindowsFeature -name Web-Application-Proxy).Installed)
     return $result
+}
+
+function Test-IsADFSInstalled {
+    #role installed (not necessarily configured)
+    return [bool](Get-WindowsFeature -Name ADFS-Federation).Installed
 }
 
 function Invoke-LdapQuery {
@@ -2439,11 +2465,12 @@ function Test-HTTP2Disablement {
    
     If ($WinVer -ge [Version]"10.0.17763") {
 
+    #$regkey is only used for display in the messages below
     $regkey = "HKLM:SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp\"
     $name = "EnableDefaultHTTP2"
-    $regkeyvalue = Get-ItemProperty -Path $regkey -Name $name -ErrorAction Ignore
+    $regkeyvalue = Get-RegistryValue -SubKey 'SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp' -Name $name
 
-    switch($regkeyvalue.EnableDefaultHTTP2)
+    switch($regkeyvalue)
      {
       0 {
           $returnmsg = @"
@@ -3020,13 +3047,11 @@ Function Start-LdapTrace {
     if(!$isproxy) {
         if ($TraceEnabled -and $LdapTraceEnabled) {
         Write-host "Starting LDAP Trace" -ForegroundColor DarkCyan
-        #enable per ldap tracing for: powershell/ise; wsmprovhost and the service itself
-        #(ISE stays traced: customers may configure AD FS from ISE while tracing, even though this script itself does not run in ISE)
-        New-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\powershell_ise.exe' -Force | Out-Null
-        New-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\powershell.exe' -Force | Out-Null
-        New-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\Microsoft.IdentityServer.ServiceHost.exe' -Force | Out-Null
-        New-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\wsmprovhost.exe' -Force | Out-Null
-        
+        #enable per process ldap tracing ($LdapTraceProcesses); CreateSubKey also opens an existing key without error
+        foreach ($p in $LdapTraceProcesses) {
+            [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey("$LdapTraceKey\$p").Dispose()
+        }
+
         Push-Location $TraceDir
             ForEach ($log in $ldapetlOn) {
 	        cmd.exe /c $log |Out-Null
@@ -3046,11 +3071,12 @@ Function Stop-LdapTrace {
 	    	cmd.exe /c $log |Out-Null
 	    	}
             Pop-Location
-            # SilentlyContinue: during cleanup after an aborted run the keys may not have been created
-            Remove-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\powershell_ise.exe' -Force -ErrorAction SilentlyContinue | Out-Null
-            Remove-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\powershell.exe' -Force -ErrorAction SilentlyContinue | Out-Null
-            Remove-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\Microsoft.IdentityServer.ServiceHost.exe' -Force -ErrorAction SilentlyContinue | Out-Null
-            Remove-Item 'HKLM:\System\CurrentControlSet\Services\ldap\Tracing\wsmprovhost.exe' -Force -ErrorAction SilentlyContinue | Out-Null
+            #always remove all per process keys, including leftovers from earlier troubleshooting
+            #(DeleteSubKeyTree with $false does not throw if a key is already gone, e.g. after an aborted run)
+            foreach ($p in $LdapTraceProcesses) {
+                try { [Microsoft.Win32.Registry]::LocalMachine.DeleteSubKeyTree("$LdapTraceKey\$p", $false) }
+                catch { Write-Warning "Could not remove HKLM\$LdapTraceKey\$p : $($_.Exception.Message)" }
+            }
         }
         else { Write-host "LDAP Tracing was not enabled" -ForegroundColor DarkCyan }
     }
@@ -3211,6 +3237,100 @@ function Get-ADFSFarmNameFromSSLBinding {
     }
 }
 
+function Resolve-ADFSServiceAccount {
+    <#
+        Tries to resolve the AD FS service account
+        For Status other than Found, Error explains why and the AD details are empty.
+    #>
+    param([string]$AccountName)
+
+    $result = [PSCustomObject]@{
+        Account           = $AccountName
+        AccountType       = $null      # Domain | BuiltIn
+        Status            = $null
+        Error             = $null
+        Domain            = $null
+        DomainController  = $null
+        LdapFilter        = $null
+        DistinguishedName = $null
+        ObjectClass       = $null
+        IsGmsa            = $null
+        GmsaAllowedHosts  = $null
+        Spns              = $null
+        EncTypesRaw       = $null      # msDS-SupportedEncryptionTypes as stored (null = not set)
+        EncTypes          = $null      # decoded
+    }
+
+    # 1) empty / SCM lookup failure (ServiceConfigHelper returns *_failed strings instead of throwing)
+    if ([string]::IsNullOrWhiteSpace($AccountName)) {
+        $result.Status = 'Empty'; $result.Error = 'No service account configured.'; return $result
+    }
+    if ($AccountName -like '*_failed') {
+        $result.Status = 'ScmFailed'; $result.Error = "Service account could not be read from the Service Control Manager ($AccountName)."; return $result
+    }
+
+    # 2) built-in or local account (same rule as in ADFS-tracing.ps1)
+    $prefix = if ($AccountName.Contains('\')) { $AccountName.Split('\')[0] } else { $null }
+    if ((-not $AccountName.Contains('@') -and -not $AccountName.Contains('\')) -or
+        ($prefix -in @('NT AUTHORITY', 'NT SERVICE', '.', $env:COMPUTERNAME))) {
+        $result.AccountType = 'BuiltIn'; $result.Status = 'BuiltIn'
+        $result.Error = "Built-in or local account '$AccountName': not an AD account, no AD lookup possible."
+        return $result
+    }
+
+    # 3) domain account: filter and domain from the name format (same as ADFS-tracing.ps1)
+    $result.AccountType = 'Domain'
+    if ($AccountName.Contains('@')) {
+        $result.LdapFilter = "(userprincipalname=$AccountName)"
+        $result.Domain     = $AccountName.Split('@')[1]
+    } else {
+        $result.LdapFilter = "(samaccountname=$($AccountName.Split('\')[1]))"
+        $result.Domain     = $prefix
+    }
+
+    # 4) domain controller for that domain
+    try {
+        $result.DomainController = [string](New-Object System.DirectoryServices.DirectoryEntry("LDAP://$($result.Domain)/RootDSE")).dnshostname
+    } catch {
+        $result.Status = 'LookupFailed'; $result.Error = "No domain controller found for domain '$($result.Domain)': $($_.Exception.Message)"; return $result
+    }
+    if ([string]::IsNullOrEmpty($result.DomainController)) {
+        $result.Status = 'LookupFailed'; $result.Error = "No domain controller found for domain '$($result.Domain)'."; return $result
+    }
+
+    # 5) one LDAP query for the account
+    $re = Invoke-LdapQuery -filter $result.LdapFilter -att '*' -conn $result.DomainController
+    if ($re.GetType().Name -ne 'SearchResponse') {
+        if ($re.Response.ResultCode -eq 'NoSuchObject') { $result.Status = 'NotFound'; $result.Error = "Account not found. LDAP: $($re.Response.ErrorMessage)" }
+        else { $result.Status = 'LookupFailed'; $result.Error = "LDAP query failed: $($re.Message)" }
+        return $result
+    }
+    if ($re.Entries.Count -eq 0) { $result.Status = 'NotFound'; $result.Error = "Account '$AccountName' not found in AD (filter $($result.LdapFilter))."; return $result }
+    if ($re.Entries.Count -gt 1) {
+        $result.Status = 'Ambiguous'
+        $result.Error  = "$($re.Entries.Count) objects match filter $($result.LdapFilter): " + (($re.Entries | ForEach-Object { $_.DistinguishedName }) -join '; ')
+        return $result
+    }
+
+    # 6) read the result
+    $entry = $re.Entries[0]
+    $result.Status            = 'Found'
+    $result.DistinguishedName = $entry.DistinguishedName
+    $result.ObjectClass       = @($entry.Attributes['objectclass'].GetValues([string]))
+    $result.IsGmsa            = $result.ObjectClass -contains 'msDS-GroupManagedServiceAccount'
+    if ($result.IsGmsa -and $entry.Attributes.Contains('msds-groupmsamembership')) {
+        $sd = New-Object System.DirectoryServices.ActiveDirectorySecurity
+        $sd.SetSecurityDescriptorBinaryForm($entry.Attributes['msds-groupmsamembership'][0])
+        $result.GmsaAllowedHosts = $sd.AccessToString
+    }
+    $result.Spns = if ($entry.Attributes.Contains('serviceprincipalname')) { @($entry.Attributes['serviceprincipalname'].GetValues([string])) } else { @() }
+    if ($entry.Attributes.Contains('msds-supportedencryptiontypes')) {
+        $result.EncTypesRaw = [int]($entry.Attributes['msds-supportedencryptiontypes'].GetValues([string])[0])
+        $result.EncTypes    = [KrbEnum]::EnumerateKrb($result.EncTypesRaw)
+    }
+    return $result
+}
+
 function Get-ServiceAccountDetails {
     #initialize  object to store the result: gsad is the acronym of the function name ( g = get, sa = service account, d = details )
     $gsad = New-Object -TypeName PSObject
@@ -3226,79 +3346,57 @@ function Get-ServiceAccountDetails {
             return $gsad
         }
 
-        if (!$SVCACC) {
-            #this would be unexpected as the service account is mandatory for a service to run unless someone deleted the service account from service config/registry
-            $gsad | Add-Member -MemberType NoteProperty -Name "ADFS Service Account" -Value "Error: No ADFS Service Account configured. This is unexpected and could mean the service account was removed from the service configuration in Windows(Registry)."
-            return $gsad
-        } elseif ($SVCACC -like '*_failed') {
-            #ServiceConfigHelper returns OpenSCManager_failed / OpenService_failed / QueryServiceConfig_failed instead of throwing
-            $gsad | Add-Member -MemberType NoteProperty -Name "ADFS Service Account" -Value "Error: Failed to retrieve ADFS Service Account from Service Control Manager ($SVCACC). The AD FS Role may not be installed. Skipping Service Account checks."
-            return $gsad
-        } else {
-            $gsad | Add-Member -MemberType NoteProperty -Name "ADFS Service Account" -Value $SVCACC
-        }
+        #resolve the account (name format, built-in check, LDAP lookup) in one place
+        $sa = Resolve-ADFSServiceAccount -AccountName $SVCACC
 
-        #Built-in or local accounts (LocalSystem, NT AUTHORITY\..., NT SERVICE\..., .\user, <COMPUTERNAME>\user) are not valid
-        #AD FS service accounts; typically the AD FS service has not been configured yet. Treat as bad account and skip LDAP queries.
-        $acctPrefix = if ($SVCACC.Contains('\')) { $SVCACC.Split('\')[0] } else { $null }
-        if ((-not $SVCACC.Contains('@') -and -not $SVCACC.Contains('\')) -or
-            ($acctPrefix -in @('NT AUTHORITY', 'NT SERVICE', '.', $env:COMPUTERNAME))) {
-            $gsad | Add-Member -MemberType NoteProperty -Name "Service Account Check" -Value "Error: The ADFS service is configured with the built-in or local account '$SVCACC'. AD FS requires a domain user account or a group Managed Service Account (gMSA). The AD FS role may not be configured yet. Skipping LDAP based Service Account checks."
-            return $gsad
-        }
-
-        #detect name format UPN vs Legacy
-        if ($SVCACC.contains('@')) {
-            $filter ="(userprincipalname="+$SVCACC+")"
-            $domain = $SVCACC.Split('@')[1]
-        }
-        
-        if ($SVCACC.contains('\')) {
-            $filter ="(samaccountname="+$SVCACC.Split('\')[1]+")"
-            $domain = $SVCACC.Split('\')[0]
-        }
-        
-    $conn= (New-Object System.DirectoryServices.DirectoryEntry("LDAP://$domain/RootDSE")).dnshostname
-    [string]$att = "*"
-
-    #Performing LDAP Lookup of ADFS Service Account
-    $re= Invoke-LdapQuery -filter $filter -att $att -conn $conn
-    #1st test if its a GMSA 
-    $gmsa =$false
-
-    if(($re.GetType().Name -eq 'SearchResponse') -and ($re.Entries.Count -eq 1)) {
-        $gmsa = [Bool]($re.Entries.Attributes.objectclass.GetValues('string') -eq 'msDS-GroupManagedServiceAccount')
-        $gsad | Add-Member -MemberType NoteProperty -Name "IsManagedServiceAccount" -Value $gmsa
-
-        if($gmsa -eq $true) {
-            $adl = new-object System.DirectoryServices.ActiveDirectorySecurity
-            $adl.SetSecurityDescriptorBinaryForm($re.Entries[0].Attributes.'msds-groupmsamembership'[0])
-            $gsad | Add-Member -MemberType NoteProperty -Name "GMSA allowed Hosts" -value ($adl.AccessToString)
-        }
-        #try reading the SPN configuration from the service account
-        try { 
-           $gsad | Add-Member -MemberType NoteProperty -Name "OnAccountRegisteredSPN" -Value ($re.Entries.Attributes.serviceprincipalname.GetValues('string'))
-        } catch { 
-            #we failed to read the SPN value and must assume there is no SPN configured for this service account
-            if ($_.FullyQualifiedErrorID -eq 'InvokeMethodOnNull' ) {
-                $gsad | Add-Member -MemberType NoteProperty -Name "OnAccountRegisteredSPN" -Value "Error: No SPNs are configured for this Service Account."
+        switch ($sa.Status) {
+            'Empty' {
+                #this would be unexpected as the service account is mandatory for a service to run unless someone deleted the service account from service config/registry
+                $gsad | Add-Member -MemberType NoteProperty -Name "ADFS Service Account" -Value "Error: No ADFS Service Account configured. This is unexpected and could mean the service account was removed from the service configuration in Windows(Registry)."
+                return $gsad
+            }
+            'ScmFailed' {
+                #ServiceConfigHelper returns OpenSCManager_failed / OpenService_failed / QueryServiceConfig_failed instead of throwing
+                $gsad | Add-Member -MemberType NoteProperty -Name "ADFS Service Account" -Value "Error: Failed to retrieve ADFS Service Account from Service Control Manager ($SVCACC). The AD FS Role may not be installed. Skipping Service Account checks."
+                return $gsad
             }
         }
+        $gsad | Add-Member -MemberType NoteProperty -Name "ADFS Service Account" -Value $SVCACC
 
-        #whilst we are at it try and get the kerberos encryption type value if there is one configured
-        Try { 
-            $EncType= [int]::Parse($re.Entries[0].Attributes.'msds-supportedencryptiontypes'.GetValues('string')) 
-        } Catch { 
-        #if we dont find a configured value we must assume its not set so lets use -1 explicitly
-            $EncType=-1
+        #domain of the account, used for the GC connection of the duplicate SPN check below
+        #built-in accounts give no domain --> fall back to the domain of this computer (not the farm name, its DNS namespace can differ)
+        $domain = $sa.Domain
+        if ([string]::IsNullOrEmpty($domain)) {
+            try { $domain = [System.DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain().Name } catch { $domain = $null }
         }
+
+    if ($sa.Status -eq 'BuiltIn') {
+        #Built-in or local accounts (LocalSystem, NT AUTHORITY\..., NT SERVICE\..., .\user, <COMPUTERNAME>\user) are not valid
+        #AD FS service accounts; typically the AD FS service has not been configured yet. Only the account specific checks are skipped.
+        $gsad | Add-Member -MemberType NoteProperty -Name "Service Account Check" -Value "Error: The ADFS service is configured with the built-in or local account '$SVCACC'. AD FS requires a domain user account or a group Managed Service Account (gMSA). The AD FS role may not be configured yet. Account specific checks are skipped."
+        # -3: built-in account, no encryption type setting in AD
+        $EncType=-3
+
+    } elseif ($sa.Status -eq 'Found') {
+        $gsad | Add-Member -MemberType NoteProperty -Name "IsManagedServiceAccount" -Value $sa.IsGmsa
+
+        if ($sa.IsGmsa -and $null -ne $sa.GmsaAllowedHosts) {
+            $gsad | Add-Member -MemberType NoteProperty -Name "GMSA allowed Hosts" -value $sa.GmsaAllowedHosts
+        }
+
+        #SPNs come from the same account query; none set --> error message
+        if ($sa.Spns.Count -gt 0) {
+            $gsad | Add-Member -MemberType NoteProperty -Name "OnAccountRegisteredSPN" -Value $sa.Spns
+        } else {
+            $gsad | Add-Member -MemberType NoteProperty -Name "OnAccountRegisteredSPN" -Value "Error: No SPNs are configured for this Service Account."
+        }
+
+        #kerberos encryption type value of the account; not set --> -1
+        $EncType = if ($null -eq $sa.EncTypesRaw) { -1 } else { $sa.EncTypesRaw }
 
     } else {
-        if ($re.Response.ResultCode -eq "NoSuchObject") {
-            $gsad | Add-Member -MemberType NoteProperty -Name "ServiceAccount query failed" -value "Service Account not found. Ldap Error:`r`n$($re.Response.ErrorMessage)"
-        } else {
-            $gsad | Add-Member -MemberType NoteProperty -Name "ServiceAccount query failed" -value "Unable to resolve the Service Account. Use AD tools like 'setspn' or 'dsa.msc' to verify the Account exists in AD."
-        }
+        #NotFound / Ambiguous / LookupFailed: account specific checks are skipped
+        $gsad | Add-Member -MemberType NoteProperty -Name "ServiceAccount query failed" -value ("$($sa.Status): $($sa.Error)`r`nUse AD tools like 'setspn' or 'dsa.msc' to verify the Account exists in AD.")
         # if we failed to find the account use -2 so we later dont call enum but log appropriate message
         $EncType=-2
     }
@@ -3311,7 +3409,7 @@ function Get-ServiceAccountDetails {
     #let assume ADFS service is running and we can query adfsproperties from powershell
     if ($null -eq $farmname ) {
         try {  
-            $farmname = (get-adfsproperties).hostname 
+            $farmname = (get-adfsproperties -ErrorAction Stop).hostname
         } catch { }
     }
 
@@ -3332,8 +3430,9 @@ function Get-ServiceAccountDetails {
 
     #if we have a hostname lets attempt to perform a check for duplicate SPNs
     #first check create the connection object. Use GlobalCatalog as we may have a dupe in a child domain of the forest
-    if (!($null -eq $farmname )) {
-        $gconn= (New-Object System.DirectoryServices.DirectoryEntry("GC://$domain/RootDSE")).dnshostname
+    if (!($null -eq $farmname ) -and $domain) {
+        try { $gconn = [string](New-Object System.DirectoryServices.DirectoryEntry("GC://$domain/RootDSE")).dnshostname } catch { $gconn = $null }
+        if ([string]::IsNullOrEmpty($gconn)) { $gconn = $null }
         #$filter= [string]::format("(serviceprincipalname=*/{0})", $farmname ) 
         # replace old wildcard query with index optimized SPN query for http/farmname and host/farmname. 
         # old query ran against all DS objects which means a DC spents significant CPU and disk io on running through all objects, using host/, http/ query instead runs against the SPN index and is much faster.
@@ -3342,31 +3441,46 @@ function Get-ServiceAccountDetails {
     }
 
     #if we dont have a hostname we cannot create the ldap connection and filter so we dont need to run the query after all
+    if ($null -eq $farmname) {
+        $gsad | Add-Member -MemberType NoteProperty -Name "SPN Check" -Value "Test skipped. Could not retrieve ADFS farmname from configuration. The service may not be running or is not yet configured"
+    } elseif (-not $domain) {
+        $gsad | Add-Member -MemberType NoteProperty -Name "SPN Check" -Value "Test skipped. Could not determine the AD domain of the service account or this computer."
+    } elseif ($null -eq $gconn) {
+        $gsad | Add-Member -MemberType NoteProperty -Name "SPN Check" -Value "Test skipped. No global catalog server found for domain '$domain'."
+    }
+
     if (!($null -eq $gconn)) {
         
         $re= Invoke-LdapQuery -filter $filter -att $att -conn $gconn
 
         if ($null -eq $re -or $re.GetType().Name -ne 'SearchResponse') {
-            $gsad | Add-Member -MemberType NoteProperty -Name "Duplicate SPN Check" -Value "Error: Duplicate SPN check failed. LDAP query did not return a valid SearchResponse.`r`nYou can use 'setspn.exe -f -q */$($farmname)' to query for duplicate SPN's in the forest.`r`n."
+            $gsad | Add-Member -MemberType NoteProperty -Name "SPN Check" -Value "Error: The SPN query against the global catalog failed.`r`nCheck manually with: setspn.exe -f -q */$($farmname)"
         } else {
             $entryCount = [int]$re.Entries.Count
 
             if ($entryCount -eq 0) {
-                $gsad | Add-Member -MemberType NoteProperty -Name "Duplicate SPN Check" -Value "Error: No SPN entries were returned for farm name '$farmname'. Exactly one entry is expected.`r`nThis may indicate missing SPNs for the AD FS service account."
+                #name the configured account, except built-in accounts (unsupported, no valid target for the SPN)
+                $spnTarget = if ($sa.Status -ne 'BuiltIn') { "the AD FS service account '$SVCACC'" } else { "the AD FS service account" }
+                $gsad | Add-Member -MemberType NoteProperty -Name "SPN Check" -Value "Error: No account holds the SPN http/ or host/$farmname. Register it on $spnTarget."
             } elseif ($entryCount -gt 1) {
                 $obj= $re.Entries | ForEach-Object { 
                                     [String]::Format("`r`nAccount: {0}`r`nSPNs : {1}`n",
                                                 $_.distinguishedName ,  
                                                 ($_.Attributes.'serviceprincipalname'.GetValues('string') -join " ; ") )
                                                 }
-                $gsad | Add-Member -MemberType NoteProperty -Name "Duplicate SPN Check" -Value ("Error: Duplicate SPN entries detected for farm name '$farmname'. Exactly one entry is expected, but $entryCount were returned.`r`n" + $obj)
+                $gsad | Add-Member -MemberType NoteProperty -Name "SPN Check" -Value ("Error: $entryCount accounts hold the SPN http/ or host/$farmname. Only the AD FS service account may hold it.`r`n" + $obj)
             } else {
                 $obj= $re.Entries | ForEach-Object { 
                                     [String]::Format("`r`nAccount: {0}`r`nSPNs : {1}`n",
                                                 $_.distinguishedName ,  
                                                 ($_.Attributes.'serviceprincipalname'.GetValues('string') -join " ; ") )
                                                 }
-                $gsad | Add-Member -MemberType NoteProperty -Name "Duplicate SPN Check" -Value ("Success: Exactly one SPN entry was returned for farm name '$farmname'.`r`n" + $obj)
+                #exactly one holder: for a found domain account it must be the service account itself
+                if ($sa.Status -eq 'Found' -and $re.Entries[0].DistinguishedName -ne $sa.DistinguishedName) {
+                    $gsad | Add-Member -MemberType NoteProperty -Name "SPN Check" -Value ("Error: The SPN for '$farmname' is registered on another account, not on the AD FS service account '$SVCACC'. Kerberos authentication to AD FS will fail.`r`nMove the SPN to the service account.`r`n" + $obj)
+                } else {
+                    $gsad | Add-Member -MemberType NoteProperty -Name "SPN Check" -Value ("Success: Exactly one account holds the SPN for '$farmname'.`r`n" + $obj)
+                }
             }
         }
     }
@@ -3400,13 +3514,19 @@ function Get-ServiceAccountDetails {
     # Background: since the 2026 Kerberos hardening (CVE-2026-20833; enforcement from April 2026, final from July 2026)
     # domain controllers use AES only for accounts without msDS-SupportedEncryptionTypes and issue RC4 tickets only
     # when an account is explicitly configured for RC4. The DC side (DefaultDomainSupportedEncTypes etc.) is not queried.
-    $AesRecommendation = "Recommendation: set the attribute 'msds-supportedencryptiontypes' of the ADFS service account to 24 (0x18, AES only).`r`nUse 0x24 (RC4 with AES session keys) only as a last resort if RC4 is still required."
+    #ready-to-run command for the admin, only if the account was found (needs the ActiveDirectory module and write permission on the account)
+    $fixHint = ""
+    if ($sa.Status -eq 'Found') {
+        $fixCmd  = "Set-ADObject -Identity '{0}' -Replace @{{'msDS-SupportedEncryptionTypes'=24}}" -f $sa.DistinguishedName.Replace("'", "''")
+        $fixHint = "`r`nA domain administrator can apply this with the following command on a domain controller or any server with the RSAT AD PowerShell module installed:`r`n" + $fixCmd
+    }
+    $AesRecommendation = "Recommendation: set 'msds-supportedencryptiontypes' on the service account to 24 (AES only).`r`nUse 36 (0x24, RC4 with AES session keys) only if RC4 is still required." + $fixHint
 
     # used when the common encryption types contain no AES (RC4 or weaker will be used); both lists are shown in the lines above
-    $RC4NotSetMsg = "Kerberos tickets for AD FS will use RC4: the service account and the local Kerberos policy have no AES encryption type in common.`r`nRC4 is insecure (Kerberoasting) and is only issued because it is explicitly configured.`r`n" + $AesRecommendation
+    $RC4NotSetMsg = "Kerberos will use RC4, because the service account and the local policy have no AES type in common. RC4 is insecure and considered deprecated.`r`n" + $AesRecommendation
 
     # used when the service account is explicitly RC4-only but the local policy does not allow RC4
-    $RC4NoPolicysupMsg = "The ADFS service account is explicitly configured for RC4 only, but the local Kerberos policy does not allow RC4.`r`nKerberos authentication to the ADFS service will fail.`r`n" + $AesRecommendation
+    $RC4NoPolicysupMsg = "The service account allows only RC4, but the local Kerberos policy does not. Kerberos authentication to AD FS will fail.`r`n" + $AesRecommendation
     
     #get KrbConfig from OS Policy
     $HostKrbCfg = Test-KRBEncTypePolicy 
@@ -3421,14 +3541,17 @@ function Get-ServiceAccountDetails {
 
     switch ($EncType) {
         0  { $SvcKrbCfg = 'AES128_CTS_HMAC_SHA1_96','AES256_CTS_HMAC_SHA1_96'
-             $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType from ServiceAccount" -Value ("explicitly set to 0 (handled like not configured). Domain controllers with the 2026 Kerberos updates use AES only (AES128 | AES256); unpatched DCs may still use RC4.`r`n" + $AesRecommendation)
+             $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType from ServiceAccount" -Value ("set to 0, which counts as not configured. Domain controllers with the 2026 updates use AES, older or unpatched ones may still use RC4.`r`n" + $AesRecommendation)
            }
         -1 { $SvcKrbCfg = 'AES128_CTS_HMAC_SHA1_96','AES256_CTS_HMAC_SHA1_96'
-             $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType from ServiceAccount" -Value ("not configured. Domain controllers with the 2026 Kerberos updates use AES only (AES128 | AES256); unpatched DCs may still use RC4.`r`n" + $AesRecommendation)
+             $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType from ServiceAccount" -Value ("not configured. Domain controllers with the 2026 updates use AES, older or unpatched ones may still use RC4.`r`n" + $AesRecommendation)
            }
         -2 { #we failed to find service account previously..nothing to evaluate here
-             $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType from ServiceAccount" -Value "Failed to enumerate ServiceAccount"  
-           }  
+             $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType from ServiceAccount" -Value "Failed to enumerate ServiceAccount"
+           }
+        -3 { #built-in account..no encryption type setting in AD
+             $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType from ServiceAccount" -Value "Not applicable. '$SVCACC' is a built-in account and has no encryption type setting in AD."
+           }
         default { $SvcKrbCfg = [KrbEnum]::EnumerateKrb($EncType) 
                   $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType from ServiceAccount" -Value $($SvcKrbCfg -join " | ")
                 } 
@@ -3437,8 +3560,12 @@ function Get-ServiceAccountDetails {
     #encryption types supported by both the OS policy and the service account (plain array, so .Count is reliable)
     $commonItems = @($SvcKrbCfg | Where-Object { $HostKrbCfg -contains $_ })
 
+    #built-in account: nothing to compare with the OS policy
+    if ($EncType -eq -3) {
+        $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType expected" -Value "Not evaluated. A comparison with the OS policy needs a domain account or gMSA."
+
     #service account (or OS policy) could not be evaluated earlier (notFound/NotExisting)
-    if ($null -eq $SvcKrbCfg -or $null -eq $HostKrbCfg) {
+    } elseif ($null -eq $SvcKrbCfg -or $null -eq $HostKrbCfg) {
         $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType expected" -Value "Cannot predict KrbEType usage. A previous query failed"
 
     #no common encryption type at all: Kerberos authentication will fail. log error
@@ -3450,7 +3577,7 @@ function Get-ServiceAccountDetails {
         } else {
             #any other combination without overlap (e.g. account AES only, local policy RC4 only)
             $gsad | Add-Member -MemberType NoteProperty -Name "KrbEType expected" -Value "None (no common encryption type)"
-            $gsad | Add-Member -MemberType NoteProperty -Name "Error" -Value "The ADFS service account and the local Kerberos policy have no encryption type in common. Kerberos authentication to the ADFS service will fail.`r`nAlign the attribute 'msds-supportedencryptiontypes' of the service account and the policy 'Network security: Configure encryption types allowed for Kerberos'; AES is recommended."
+            $gsad | Add-Member -MemberType NoteProperty -Name "Error" -Value "The service account and the local Kerberos policy have no encryption type in common. Kerberos authentication to AD FS will fail.`r`nAlign 'msds-supportedencryptiontypes' on the service account with the policy 'Network security: Configure encryption types allowed for Kerberos'. AES is recommended."
         }
 
     #common encryption types include AES --> AES is used
@@ -3460,7 +3587,7 @@ function Get-ServiceAccountDetails {
         #AES is used, but RC4/DES is still enabled on the service account --> educate: deprecated, remove it
         $weak = @($SvcKrbCfg | Where-Object { $_ -match '^(RC4|DES)' })
         if ($weak.Count -gt 0) {
-            $gsad | Add-Member -MemberType NoteProperty -Name "Notice" -Value ([string]::Format("{0} is still enabled on the ADFS service account.`r`nAES is used here, but RC4 and DES are deprecated and considered insecure (Kerberoasting); since the 2026 Kerberos hardening (CVE-2026-20833) RC4 is only issued when explicitly configured.`r`nRemove them from the configuration: set the attribute 'msds-supportedencryptiontypes' of the ADFS service account to 24 (0x18, AES only).", ($weak -join ' | ')))
+            $gsad | Add-Member -MemberType NoteProperty -Name "Notice" -Value ([string]::Format("{0} is still enabled on the service account. It is deprecated and should be removed.`r`nRecommendation: set 'msds-supportedencryptiontypes' to 24 (AES only).{1}", ($weak -join ' and '), $fixHint))
         }
 
     #common encryption types but no AES (RC4 or even weaker) --> log warning and recommend AES
@@ -3473,8 +3600,18 @@ function Get-ServiceAccountDetails {
    Return $gsad
 }
 
+Function Get-ServiceState {
+    # service status as text (Running, Stopped, StartPending, ...); NotFound if the service does not exist
+    param([string]$Name)
+    $svc = New-Object System.ServiceProcess.ServiceController($Name)
+    # get_Status() instead of .Status: PowerShell turns an exception in a property getter into $null, a method call throws
+    try { return [string]$svc.get_Status() }
+    catch { return 'NotFound' }
+    finally { $svc.Dispose() }
+}
+
 Function Get-ADFSConfig {
-    
+
     Push-Location $TraceDir
     if ($isproxy) { # ADFS proxy 2012
 	    if ($WinVer -eq [Version]"6.2.9200" ) {
@@ -3491,78 +3628,99 @@ Function Get-ADFSConfig {
 		}
     }
     else {
-  	    # Common ADFS commands to all version
-        if ((Get-AdfsSyncProperties).Role -eq 'PrimaryComputer') {
+        # The AD FS cmdlets need the running service. All of them except Get-AdfsSyncProperties are primary-only,
+        # so they are skipped through $isPrimary. Get-AdfsSslCertificate (http.sys), Get-ServiceAccountDetails (SCM/LDAP),
+        # Get-ADFSAzureMfaAdapterConfig (config DB) and the config file copy run regardless of the service state.
+        $svcState = Get-ServiceState -Name 'adfssrv'
+        $stateText = if ($svcState -eq 'NotFound') { 'not installed' } else { $svcState }
+        $syncProperties = $null
+        $roleText = $null
+        if ($svcState -eq 'Running') {
+            # role of this node, queried once (WID farms: farm configuration is read on the primary node only)
+            try {
+                $syncProperties = Get-AdfsSyncProperties -ErrorAction Stop
+                $roleText = $syncProperties.Role
+            } catch {
+                $roleText = "unknown. Get-AdfsSyncProperties failed: $($_.Exception.Message)"
+            }
+        } else {
+            $roleText = "unknown. Get-AdfsSyncProperties needs the running AD FS service."
+            Write-Host "The AD FS service is $stateText. Configuration cmdlets that need the service are skipped." -ForegroundColor Yellow
+        }
+        $isPrimary = $null -ne $syncProperties -and $syncProperties.Role -eq 'PrimaryComputer'
+
+        $statusText = "AD FS service (adfssrv): $stateText`r`nNode role: $roleText"
+        if ($null -eq $syncProperties) {
+            if ($svcState -eq 'Running') { $statusText += "`r`nThe AD FS configuration cmdlets were not run." }
+            else { $statusText += "`r`nThe AD FS configuration and device registration cmdlets were not run." }
+        }
+        $statusText | Out-File "ADFS-ServiceStatus.txt"
+
+        # ADFS 2012 and later (all versions)
+        if ($isPrimary) {
             Get-AdfsAttributeStore | format-list * | Out-file "Get-AdfsAttributeStore.txt"
-	        Get-AdfsCertificate | format-list * | Out-file "Get-AdfsCertificate.txt"
-	        Get-AdfsClaimDescription | format-list * | Out-file "Get-AdfsClaimDescription.txt"
-	        Get-AdfsClaimsProviderTrust | format-list * | Out-file "Get-AdfsClaimsProviderTrust.txt"
-	        Get-AdfsEndpoint | format-list * | Out-file "Get-AdfsEndpoint.txt"
-	        Get-AdfsProperties | format-list * | Out-file "Get-AdfsProperties.txt"
-            Test-WiaSupportedUserAgents | format-list * | Out-file "Get-ADFSproperties.txt" -Append
-	        Get-AdfsRelyingPartyTrust | format-list * | Out-file "Get-AdfsRelyingPartyTrust.txt"
+            Get-AdfsCertificate | format-list * | Out-file "Get-AdfsCertificate.txt"
+            Get-AdfsClaimDescription | format-list * | Out-file "Get-AdfsClaimDescription.txt"
+            Get-AdfsClaimsProviderTrust | format-list * | Out-file "Get-AdfsClaimsProviderTrust.txt"
+            Get-AdfsEndpoint | format-list * | Out-file "Get-AdfsEndpoint.txt"
+            Get-AdfsProperties | format-list * | Out-file "Get-AdfsProperties.txt"
+            Get-AdfsRelyingPartyTrust | format-list * | Out-file "Get-AdfsRelyingPartyTrust.txt"
         }
+        if ($null -ne $syncProperties) { $syncProperties | format-list * | Out-file "Get-AdfsSyncProperties.txt" }
+        Get-AdfsSslCertificate | format-list * | Out-file "Get-AdfsSslCertificate.txt"
+        Get-ServiceAccountDetails | format-list * | Out-file "Get-ServiceAccountDetails.txt"
 
-	        Get-AdfsSyncProperties | format-list * | Out-file "Get-AdfsSyncProperties.txt"
-	        Get-AdfsSslCertificate | format-list * | Out-file "Get-AdfsSslCertificate.txt"
-            Get-ServiceAccountDetails | format-list * | Out-file "Get-ServiceAccountDetails.txt"
-
-	if ($WinVer -ge [Version]"10.0.14393") {# ADFS commands specific to ADFS 2016,2019,2022
-        if((Get-AdfsSyncProperties).Role -eq 'PrimaryComputer') {
-            Get-AdfsAccessControlPolicy | format-list * | Out-file "Get-AdfsAccessControlPolicy.txt"
-		    Get-AdfsApplicationGroup | format-list * | Out-file "Get-AdfsApplicationGroup.txt"
-		    Get-AdfsApplicationPermission | format-list * | Out-file "Get-AdfsApplicationPermission.txt"
-		    Get-AdfsCertificateAuthority | format-list * | Out-file "Get-AdfsCertificateAuthority.txt"
-		    Get-AdfsClaimsProviderTrustsGroup | format-list * | Out-file "Get-AdfsClaimsProviderTrustsGroup.txt"
-		    Get-AdfsFarmInformation | format-list * | Out-file "Get-AdfsFarmInformation.txt"
-		    Get-AdfsLocalClaimsProviderTrust | format-list * | Out-file "Get-AdfsLocalClaimsProviderTrust.txt"
-		    Get-AdfsNativeClientApplication | format-list * | Out-file "Get-AdfsNativeClientApplication.txt"
-		    Get-AdfsRegistrationHosts | format-list * | Out-file "Get-AdfsRegistrationHosts.txt"
-		    Get-AdfsRelyingPartyTrustsGroup | format-list * | Out-file "Get-AdfsRelyingPartyTrustsGroup.txt"
-		    Get-AdfsScopeDescription | format-list * | Out-file "Get-AdfsScopeDescription.txt"
-		    Get-AdfsServerApplication | format-list * | Out-file "Get-AdfsServerApplication.txt"
-		    Get-AdfsTrustedFederationPartner | format-list * | Out-file "Get-AdfsTrustedFederationPartner.txt"
-		    Get-AdfsWebApiApplication | format-list * | Out-file "Get-AdfsWebApiApplication.txt"
-		    Get-AdfsAdditionalAuthenticationRule | format-list * | Out-file "Get-AdfsAdditionalAuthenticationRule.txt"
-		    Get-AdfsAuthenticationProvider | format-list * | Out-file "Get-AdfsAuthenticationProvider.txt"
-		    Get-AdfsAuthenticationProviderWebContent | format-list * | Out-file "Get-AdfsAuthenticationProviderWebContent.txt"
-		    Get-AdfsClient | format-list * | Out-file "Get-AdfsClient.txt"
-		    Get-AdfsGlobalAuthenticationPolicy | format-list * | Out-file "Get-AdfsGlobalAuthenticationPolicy.txt"
-		    Get-AdfsGlobalWebContent | format-list * | Out-file "Get-AdfsGlobalWebContent.txt"
-		    Get-AdfsNonClaimsAwareRelyingPartyTrust | format-list * | Out-file "Get-AdfsNonClaimsAwareRelyingPartyTrust.txt"
-		    Get-AdfsRelyingPartyWebContent | format-list * | Out-file "Get-AdfsRelyingPartyWebContent.txt"
-		    Get-AdfsWebApplicationProxyRelyingPartyTrust | format-list * | Out-file "Get-AdfsWebApplicationProxyRelyingPartyTrust.txt"
-		    Get-AdfsWebConfig | format-list * | Out-file "Get-AdfsWebConfig.txt"
-		    Get-AdfsWebTheme | format-list * | Out-file "Get-AdfsWebTheme.txt"
-            Get-AdfsRelyingPartyWebTheme | format-list * | Out-file "Get-AdfsRelyingPartyWebTheme.txt"
-        }
+        # ADFS 2012 R2 and later (consolidated: these were listed twice, in a 2012 R2 block and in the 2016+ block)
+        if ($WinVer -ge [Version]"6.3.9600") {
+            if ($isPrimary) {
+                # WiaSupportedUserAgents exists from ADFS 2012 R2 on; appended to the properties file written above
+                Test-WiaSupportedUserAgents | format-list * | Out-file "Get-AdfsProperties.txt" -Append
+                Get-AdfsAdditionalAuthenticationRule | format-list * | Out-file "Get-AdfsAdditionalAuthenticationRule.txt"
+                Get-AdfsAuthenticationProvider | format-list * | Out-file "Get-AdfsAuthenticationProvider.txt"
+                Get-AdfsAuthenticationProviderWebContent | format-list * | Out-file "Get-AdfsAuthenticationProviderWebContent.txt"
+                Get-AdfsClient | format-list * | Out-file "Get-AdfsClient.txt"
+                Get-AdfsGlobalAuthenticationPolicy | format-list * | Out-file "Get-AdfsGlobalAuthenticationPolicy.txt"
+                Get-AdfsGlobalWebContent | format-list * | Out-file "Get-AdfsGlobalWebContent.txt"
+                Get-AdfsNonClaimsAwareRelyingPartyTrust | format-list * | Out-file "Get-AdfsNonClaimsAwareRelyingPartyTrust.txt"
+                Get-AdfsRelyingPartyWebContent | format-list * | Out-file "Get-AdfsRelyingPartyWebContent.txt"
+                Get-AdfsWebApplicationProxyRelyingPartyTrust | format-list * | Out-file "Get-AdfsWebApplicationProxyRelyingPartyTrust.txt"
+                Get-AdfsWebConfig | format-list * | Out-file "Get-AdfsWebConfig.txt"
+                Get-AdfsWebTheme | format-list * | Out-file "Get-AdfsWebTheme.txt"
+            }
             copy-item -path "$env:windir\ADFS\Microsoft.IdentityServer.ServiceHost.Exe.Config" -Destination $TraceDir
+            Get-DRSConfig -ServiceRunning ($svcState -eq 'Running') -StateText $stateText
+        }
+
+        # ADFS 2016 and later only (must not run on 2012 / 2012 R2)
+        if ($WinVer -ge [Version]"10.0.14393") {
+            if ($isPrimary) {
+                Get-AdfsAccessControlPolicy | format-list * | Out-file "Get-AdfsAccessControlPolicy.txt"
+                Get-AdfsApplicationGroup | format-list * | Out-file "Get-AdfsApplicationGroup.txt"
+                Get-AdfsApplicationPermission | format-list * | Out-file "Get-AdfsApplicationPermission.txt"
+                Get-AdfsCertificateAuthority | format-list * | Out-file "Get-AdfsCertificateAuthority.txt"
+                Get-AdfsClaimsProviderTrustsGroup | format-list * | Out-file "Get-AdfsClaimsProviderTrustsGroup.txt"
+                Get-AdfsFarmInformation | format-list * | Out-file "Get-AdfsFarmInformation.txt"
+                Get-AdfsLocalClaimsProviderTrust | format-list * | Out-file "Get-AdfsLocalClaimsProviderTrust.txt"
+                Get-AdfsNativeClientApplication | format-list * | Out-file "Get-AdfsNativeClientApplication.txt"
+                Get-AdfsRegistrationHosts | format-list * | Out-file "Get-AdfsRegistrationHosts.txt"
+                Get-AdfsRelyingPartyTrustsGroup | format-list * | Out-file "Get-AdfsRelyingPartyTrustsGroup.txt"
+                Get-AdfsScopeDescription | format-list * | Out-file "Get-AdfsScopeDescription.txt"
+                Get-AdfsServerApplication | format-list * | Out-file "Get-AdfsServerApplication.txt"
+                Get-AdfsTrustedFederationPartner | format-list * | Out-file "Get-AdfsTrustedFederationPartner.txt"
+                Get-AdfsWebApiApplication | format-list * | Out-file "Get-AdfsWebApiApplication.txt"
+                Get-AdfsRelyingPartyWebTheme | format-list * | Out-file "Get-AdfsRelyingPartyWebTheme.txt"
+            }
             Get-ADFSAzureMfaAdapterConfig |format-list | Out-file "Get-ADFSAzureMfaAdapterconfig.txt"
 
             ##coming soon: WHFB Cert Trust Information
-        
-            if ($WinVer -ge [Version]"10.0.17763") { #ADFS command specific to ADFS 2019+
-            if((Get-AdfsSyncProperties).Role -eq 'PrimaryComputer') {
-            Get-AdfsDirectoryProperties | format-list * | Out-file "Get-AdfsDirectoryProperties.txt"
+
+            # ADFS 2019 and later only
+            if ($WinVer -ge [Version]"10.0.17763") {
+                if ($isPrimary) {
+                    Get-AdfsDirectoryProperties | format-list * | Out-file "Get-AdfsDirectoryProperties.txt"
+                }
             }
         }
-
-	}
-	
-    if ($WinVer -eq [Version]"6.3.9600") { # ADFS commands specific to ADFS 2012 R2/consolidate this in next release
-	        Get-AdfsAdditionalAuthenticationRule | format-list * | Out-file "Get-AdfsAdditionalAuthenticationRule.txt"
-		    Get-AdfsAuthenticationProvider | format-list * | Out-file "Get-AdfsAuthenticationProvider.txt"
-		    Get-AdfsAuthenticationProviderWebContent | format-list * | Out-file "Get-AdfsAuthenticationProviderWebContent.txt"
-		    Get-AdfsClient | format-list * | Out-file "Get-AdfsClient.txt"
-		    Get-AdfsGlobalAuthenticationPolicy | format-list * | Out-file "Get-AdfsGlobalAuthenticationPolicy.txt"
-		    Get-AdfsGlobalWebContent | format-list * | Out-file "Get-AdfsGlobalWebContent.txt"
-		    Get-AdfsNonClaimsAwareRelyingPartyTrust | format-list * | Out-file "Get-AdfsNonClaimsAwareRelyingPartyTrust.txt"
-		    Get-AdfsRelyingPartyWebContent | format-list * | Out-file "Get-AdfsRelyingPartyWebContent.txt"
-		    Get-AdfsWebApplicationProxyRelyingPartyTrust | format-list * | Out-file "Get-AdfsWebApplicationProxyRelyingPartyTrust.txt"
-		    Get-AdfsWebConfig | format-list * | Out-file "Get-AdfsWebConfig.txt"
-		    Get-AdfsWebTheme | format-list * | Out-file "Get-AdfsWebTheme.txt"
-            copy-item -path "$env:windir\ADFS\Microsoft.IdentityServer.ServiceHost.Exe.Config" -Destination $TraceDir
-	}
     }
     Pop-Location
 }
@@ -3596,10 +3754,15 @@ Function Complete-Collection {
 }
 
 Function Get-DRSConfig {
-    if ((-Not $isproxy) -And ($WinVer -gt [Version]"6.2.9200"))	{
-		Push-Location $TraceDir
-		Get-AdfsDeviceRegistrationUpnSuffix | format-list * | Out-file "Get-AdfsDeviceRegistrationUpnSuffix.txt"
-		Try { $drs= Get-AdfsDeviceRegistration; $drs| Out-file "Get-AdfsDeviceRegistration.txt" }  Catch { $_.Exception.Message | Out-file "Get-AdfsDeviceRegistration.txt" }
+    # called from Get-ADFSConfig (ADFS 2012 R2 and later, current location = $TraceDir)
+    # both DRS cmdlets need the running AD FS service; the DRS object lookup in AD below does not
+    param([bool]$ServiceRunning, [string]$StateText)
+		if ($ServiceRunning) {
+			Get-AdfsDeviceRegistrationUpnSuffix | format-list * | Out-file "Get-AdfsDeviceRegistrationUpnSuffix.txt"
+			Try { $drs= Get-AdfsDeviceRegistration; $drs| Out-file "Get-AdfsDeviceRegistration.txt" }  Catch { $_.Exception.Message | Out-file "Get-AdfsDeviceRegistration.txt" }
+		} else {
+			"Get-AdfsDeviceRegistration skipped: the AD FS service is $StateText.`r`n" | Out-file "Get-AdfsDeviceRegistration.txt"
+		}
 
             # Locate the computer's AD domain and a DC via .NET (DC locator) instead of WMI
             $conn = $null
@@ -3627,22 +3790,32 @@ Function Get-DRSConfig {
 		    }
             else { "DRS Service Object search failed: "+$re.Message |Out-File Get-AdfsDeviceRegistration.txt -Append }
           }
-
-		pop-location
-	}
 }
 
 function Get-NetFxVersion {
     $fx=[PSCustomObject]@{};
-    $fx| Add-Member -MemberType NoteProperty -Name 'Release' -Value ((Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full").Release)
-    foreach ($fxver in ($fxversions.GetEnumerator() | Sort-Object -Property Value )) { 
-        if (($fx.Release -eq $fxver.Value) -ne 0) { 
-            $fx | Add-Member -MemberType NoteProperty -Name 'Version' -Value ($fxver.Key.ToString()) 
-        } 
+    #read the release number with the .NET registry API (missing key or value --> $null)
+    $release = Get-RegistryValue -SubKey 'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -Name 'Release'
+    $fx| Add-Member -MemberType NoteProperty -Name 'Release' -Value $release
+    if ($null -eq $release) { return $fx }
+
+    foreach ($fxver in ($fxversions.GetEnumerator() | Sort-Object -Property Value )) {
+        if ($fx.Release -eq $fxver.Value) {
+            $fx | Add-Member -MemberType NoteProperty -Name 'Version' -Value ($fxver.Key.ToString())
+        }
+    }
+    if (-not $fx.Version) {
+        $fx | Add-Member -MemberType NoteProperty -Name 'Version' -Value '(unknown release, not in the list)'
     }
 
-    if ($fx.Release -ilt [int]394802) { 
-        $fx | Add-Member -MemberType NoteProperty -Name 'Lifecyclestate' -Value 'no longer supported. Please Update to at minimum .Net 4.6.2' 
+    #lowest supported release: 4.6.2 (394802) until its end of support on 2027-01-12 (PT), then 4.7 (460798)
+    if ((Get-Date).ToUniversalTime() -ge [datetime]::Parse('2027-01-13T07:00:00Z', [CultureInfo]::InvariantCulture).ToUniversalTime()) {
+        $minRelease = 460798; $minName = '4.7'
+    } else {
+        $minRelease = 394802; $minName = '4.6.2'
+    }
+    if ($fx.Release -lt $minRelease) {
+        $fx | Add-Member -MemberType NoteProperty -Name 'Lifecyclestate' -Value "no longer supported. Please Update to at minimum .Net $minName"
     }
     else { $fx | Add-Member -MemberType NoteProperty -Name 'Lifecyclestate' -Value 'supported' }
   return $fx
@@ -3651,14 +3824,18 @@ function Get-NetFxVersion {
 function Test-NetFxConfig {
     $nfx = [PSCustomObject]@{}
     $cSP = [Net.ServicePointManager]::SecurityProtocol
-    $SUSC= switch ((get-itemproperty -PATH "HKLM:\SOFTWARE\Microsoft\.NETFramework\v4.0.30319").SchUseStrongCrypto)
+    $SUSC= switch (Get-RegistryValue -SubKey 'SOFTWARE\Microsoft\.NETFramework\v4.0.30319' -Name 'SchUseStrongCrypto')
     {   $null {"not configured"} 0 {" explicitly disabled by registry value (0)"} 1 {"explicitly enabled by registry"}  }
-    $SDTV= switch ((get-itemproperty -PATH "HKLM:\SOFTWARE\Microsoft\.NETFramework\v4.0.30319").SystemDefaultTlsVersions)
+    $SDTV= switch (Get-RegistryValue -SubKey 'SOFTWARE\Microsoft\.NETFramework\v4.0.30319' -Name 'SystemDefaultTlsVersions')
     {   $null {"not configured"} 0 {" explicitly disabled by registry value (0)"} 1 {"explicitly enabled by registry"}  }
 
     $fxr = Get-NetFxVersion
 
-$nfx | Add-Member -MemberType NoteProperty -Name '.Net-Release' -Value ([String]::Format([CultureInfo]::InvariantCulture, "{0} {1} is {2}.", $fxr.Release,$fxr.Version,$fxr.Lifecyclestate))
+    if ($null -eq $fxr.Release) {
+        $nfx | Add-Member -MemberType NoteProperty -Name '.Net-Release' -Value "Could not read the .NET Framework 4.x release from the registry."
+    } else {
+        $nfx | Add-Member -MemberType NoteProperty -Name '.Net-Release' -Value ([String]::Format([CultureInfo]::InvariantCulture, "{0} {1} is {2}.", $fxr.Release,$fxr.Version,$fxr.Lifecyclestate))
+    }
     if (($cSP -split ', ' ) -contains 'TLS12' -or ($cSP -split ', ' ) -contains 'SystemDefault') {
         $nfx | Add-Member -MemberType NoteProperty -Name 'ServicePoint' -Value ("SSL/TLS Protocols available: " + $cSP)
         $nfx | Add-Member -MemberType NoteProperty -Name 'Information' -Value ("The Script detected that StrongCrypto is enabled`neither by default (2019 or higher) or by Registry")
@@ -3805,14 +3982,16 @@ elseif (!(Test-EULAAccepted)) {
     if ($eulaResult -eq "Accept") {
         Set-EULAAccepted -Accepted $true
     } else {
-        Write-Host "EULA declined. Exiting." -ForegroundColor Red
-        exit
+        Exit-Script -Message "EULA declined. Exiting." -Code 0
     }
 }
 
 if ((Test-IsAdmin) -AND (Test-IsServerOS)){
 Write-host "`n`n`n`n`n`n`nEULA accepted. Resuming execution" -ForegroundColor Green
 $isProxy = Test-IsWAPInstalled
+if (-not $isProxy -and -not (Test-IsADFSInstalled)) {
+    Exit-Script -Message "Neither the AD FS nor the Web Application Proxy role is installed on this server. Nothing to collect." -Code 1
+}
 if ([string]::IsNullOrEmpty($Path)) {
     $RunProp = Show-RunDialog
     $Path = $RunProp.Path.ToString()
@@ -3867,7 +4046,6 @@ Write-Host "Timezone: " -ForegroundColor DarkCyan -NoNewline; Write-Host "$([Sys
 
 Write-Progress -Activity "Gathering Configuration Data" -Status 'Getting ADFS Configuration' -percentcomplete 7
     Get-ADFSConfig
-    Get-DRSConfig
     # Runtime tracing only: clear the DNS client cache so the cache export at the end shows only lookups made during the repro.
     # In configuration-only mode the existing cache is kept and exported unchanged (useful for post-mortem analysis).
     if ($TraceEnabled) { Clear-DnsClientCache }
@@ -3932,9 +4110,10 @@ Complete-Collection
 
 }
 else {
-if (-not (Test-IsAdmin)) { Write-Host "You do not have Administrator rights! Please re-run this script as an Administrator!" -ForegroundColor Red }
-if (-not (Test-IsServerOS))     { Write-Host "This script must be run on a Windows Server OS!" -ForegroundColor Red }
+$refuseMsg = @()
+if (-not (Test-IsAdmin))    { $refuseMsg += "You do not have Administrator rights! Please re-run this script as an Administrator!" }
+if (-not (Test-IsServerOS)) { $refuseMsg += "This script must be run on a Windows Server OS!" }
 # clean end: nothing else would run after this point; exit code 1 tells callers/automation that the script refused to run
-exit 1
+Exit-Script -Message $refuseMsg -Code 1
 }
 #endregion
