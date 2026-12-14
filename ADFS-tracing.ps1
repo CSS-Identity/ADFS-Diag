@@ -123,6 +123,7 @@ Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.DirectoryServices.Protocols
+Add-Type -AssemblyName System.Net.Http
 
 #TypeDefinition for interop with native APIs
 Add-Type -TypeDefinition @"
@@ -2903,7 +2904,9 @@ function Get-WidLogs {
 Function Get-AdditionalDiagnostics {
     Push-Location $TraceDir
     ForEach ($logfile in $Filescollector) {
-		cmd.exe /c $logfile | out-null
+		# 2>&1: error output goes into the command's file instead of the console
+		# (e.g. nltest on a WAP that is not domain joined: "Enumerating domain trusts failed: Status = 1722")
+		cmd.exe /c "$logfile 2>&1" | out-null
     }
     Get-ProxySettings | out-file  $env:COMPUTERNAME-ProxySettings.txt
     Get-CertificateReport MY| out-file  $env:COMPUTERNAME-Certificates-My.txt
@@ -2921,7 +2924,9 @@ Function Get-AdditionalDiagnostics {
         }
     }
     else {
-        Get-WebApplicationProxySslCertificate|foreach-object { if($_.CtlStoreName -eq "ClientAuthIssuer" ) {Get-CertificateReport ClientAuthIssuer| out-file $env:COMPUTERNAME-Certificates-CliAuthIssuer.txt} }
+        # fails e.g. with a broken proxy trust; the error is already in Get-WebApplicationProxySslCertificate.txt (Get-ADFSConfig)
+        $sslBindings = try { Get-WebApplicationProxySslCertificate -ErrorAction Stop } catch { @() }
+        $sslBindings | foreach-object { if($_.CtlStoreName -eq "ClientAuthIssuer" ) {Get-CertificateReport ClientAuthIssuer| out-file $env:COMPUTERNAME-Certificates-CliAuthIssuer.txt} }
     }
     
     Get-DnsClientCache |Sort-Object -Property Entry |format-list |Out-File $env:COMPUTERNAME-DNSClient-Cache.txt
@@ -3600,6 +3605,493 @@ function Get-ServiceAccountDetails {
    Return $gsad
 }
 
+#region WAP / farm TLS and time checks
+# Both Test-* functions return plain text lines, ready for the console or Out-File (use -Width 200 for files).
+
+function Format-ReportLines {
+    # "Label : value" with continuation lines of the value indented under the value
+    param([string]$Label, [string]$Value, [int]$LabelWidth)
+    $indent = ' ' * ($LabelWidth + 3)
+    $parts = $Value -split "`r?`n"
+    $out = @(('{0,-' + $LabelWidth + '} : {1}') -f $Label, $parts[0])
+    foreach ($p in ($parts | Select-Object -Skip 1)) { $out += $indent + $p }
+    $out
+}
+
+function Test-WapAdfsTimeSkew {
+    # Compares the system time of this WAP with the AD FS backend. Only relevant on a WAP server.
+    # The backend time is taken from the Date header of an HTTP response; every response has one, also an error status.
+    # The Date header has a resolution of one second.
+    param(
+        [int]$SkewErrorThreshold   = 300,   # seconds
+        [int]$SkewWarningThreshold = 30,    # seconds
+        [int]$TimeoutSeconds       = 10
+    )
+    $wapLabel = "This WAP ($env:COMPUTERNAME)"
+    $w = [math]::Max(13, $wapLabel.Length)   # label width
+    $out = @('AD FS time skew')
+
+    # farm name from the proxy configuration; missing if this is no WAP or the proxy trust is not established
+    # (in rare cases the WMI namespace is not registered, e.g. after a WMI repository rebuild)
+    try {
+        $farmhostname = (Get-CimInstance -Namespace root/ADFS -ClassName ProxyService -ErrorAction Stop).HostName
+    } catch {
+        $out += Format-ReportLines 'Result' "Error: Could not read the AD FS farm name from WMI (root/ADFS, ProxyService): $($_.Exception.Message)" $w
+        return $out
+    }
+    if ([string]::IsNullOrEmpty($farmhostname)) {
+        $out += Format-ReportLines 'Result' "Error: WMI (root/ADFS, ProxyService) returned no AD FS farm name. The proxy trust may not be established." $w
+        return $out
+    }
+    $out += Format-ReportLines 'Farm name' $farmhostname $w
+
+    # status text and Date header of one finished request
+    $readResult = {
+        param($task)
+        if ($task.IsCanceled) { return @{ Text = "Error: No response within $TimeoutSeconds seconds."; Date = $null; Failed = $true } }
+        if ($task.IsFaulted)  {
+            # the HttpRequestException only says "An error occurred while sending the request"; the cause is in the inner exceptions
+            $messages = @(); $ex = $task.Exception.InnerException
+            while ($ex) { $m = $ex.Message.Trim(); if (-not $m.EndsWith('.')) { $m += '.' }; $messages += $m; $ex = $ex.InnerException }
+            return @{ Text = "Error: $($messages -join ' ')"; Date = $null; Failed = $true }
+        }
+        $response = $task.Result
+        try {
+            $date = $response.Headers.Date
+            $text = "HTTP $([int]$response.StatusCode)"
+            if ($date) { $text += ", Date header $($date.UtcDateTime.ToString('yyyy-MM-dd HH:mm:ss')) UTC" } else { $text += ", no Date header" }
+            return @{ Text = $text; Date = $date }
+        } finally { $response.Dispose() }
+    }
+
+    $url1 = "https://$farmhostname/adfs/services/trust/proxymex"
+    $url2 = "https://127.0.0.1/adfs/services/trust/mex"
+    $client = [System.Net.Http.HttpClient]::new()
+    try {
+        $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSeconds)
+        $client.DefaultRequestHeaders.UserAgent.ParseAdd("AD FS Tracing-Script")
+
+        # 1: AD FS backend, proxy endpoint of the farm
+        $req1 = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $url1)
+        # 2: this WAP, local endpoint with the farm name as host header
+        $req2 = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $url2)
+        $req2.Headers.Host = $farmhostname
+
+        $task1 = $client.SendAsync($req1)
+        $task2 = $client.SendAsync($req2)
+        # a failed request is reported per task below, so WaitAll's exception is not needed
+        try { [void][System.Threading.Tasks.Task]::WaitAll(@($task1, $task2)) } catch { }
+        $localNow = [datetime]::UtcNow
+
+        $backend = & $readResult $task1
+        $local   = & $readResult $task2
+    } finally {
+        $client.Dispose()
+    }
+    $out += Format-ReportLines 'AD FS backend' "$url1`r`n$($backend.Text)" $w
+    $out += Format-ReportLines $wapLabel "$url2 (host $farmhostname)`r`n$($local.Text)" $w
+
+    if ($backend.Failed) {
+        $out += Format-ReportLines 'Result' "Test skipped. The request to the AD FS backend failed." $w
+        return $out
+    }
+    if ($null -eq $backend.Date) {
+        $out += Format-ReportLines 'Result' "Test skipped. The AD FS backend returned no Date header." $w
+        return $out
+    }
+
+    # positive: the backend is later, so this WAP is behind; negative: this WAP is ahead
+    $skewSeconds = [math]::Round(($backend.Date.UtcDateTime - $localNow).TotalSeconds)
+    $absSeconds  = [math]::Abs($skewSeconds)
+    $direction   = if ($skewSeconds -lt 0) { 'ahead of' } else { 'behind' }
+
+    if ($absSeconds -gt $SkewErrorThreshold) {
+        $result = "Error: The system time of this WAP is $absSeconds second(s) $direction the AD FS server. The limit is $SkewErrorThreshold seconds.`r`nSynchronize the time of both servers."
+    } elseif ($absSeconds -ge $SkewWarningThreshold) {
+        $result = "Warning: The system time of this WAP is $absSeconds second(s) $direction the AD FS server. The limit is $SkewErrorThreshold seconds.`r`nSynchronize the time of both servers."
+    } else {
+        $result = "Success: The system times of this WAP and the AD FS server differ by $absSeconds second(s)."
+    }
+    $out += Format-ReportLines 'Result' $result $w
+    return $out
+}
+
+function Get-ClientTlsIssuerList {
+    # Opens a TLS 1.2 connection and records the issuer list (CTL) the server sends when it asks for a client certificate.
+    # No client certificate is sent, so the server may end the handshake afterwards; the issuer list is already known then.
+    param(
+        [string]$ConnectHost,      # host name or IP address to connect to
+        [int]$Port,
+        [string]$TlsHostName,      # name sent in the TLS handshake (SNI); selects the certificate binding on the server
+        [int]$TimeoutSeconds = 10
+    )
+    $state = @{ Requested = $false; Issuers = @(); ServerCert = $null; PolicyErrors = $null; Sent = @(); Built = @() }
+
+    # server certificate: accepted in any case, the validation result is only recorded.
+    # ChainPolicy.ExtraStore holds the certificates the server sent in the handshake (checked against the lab WAP:
+    # 3 sent, while the chain built on the client had 4 elements); ChainElements is the chain built on this computer.
+    $validateServer = {
+        param($origin, $cert, $chain, $policyErrors)
+        if ($cert) { $state.ServerCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($cert) }
+        $state.PolicyErrors = $policyErrors
+        if ($chain) {
+            $state.Sent  = @($chain.ChainPolicy.ExtraStore | ForEach-Object { [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($_) })
+            $state.Built = @($chain.ChainElements | ForEach-Object { [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($_.Certificate) })
+        }
+        return $true
+    }
+    # called when the server asks for a client certificate; $acceptableIssuers is the CTL sent by the server
+    $selectClient = {
+        param($origin, $targetHost, $localCerts, $remoteCert, $acceptableIssuers)
+        $state.Requested = $true
+        $state.Issuers = @($acceptableIssuers | Where-Object { $_ })
+        if ($remoteCert -and -not $state.ServerCert) { $state.ServerCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($remoteCert) }
+        return $null
+    }
+    $messagesOf = {
+        param($exception)
+        $messages = @(); $ex = $exception
+        # skip PowerShell's "Exception calling ... with n argument(s)" wrapper, it repeats the inner message
+        if ($ex -is [System.Management.Automation.MethodInvocationException] -and $ex.InnerException) { $ex = $ex.InnerException }
+        while ($ex) { $m = $ex.Message.Trim(); if (-not $m.EndsWith('.')) { $m += '.' }; if ($messages -notcontains $m) { $messages += $m }; $ex = $ex.InnerException }
+        $messages -join ' '
+    }
+
+    $result = [ordered]@{
+        Endpoint = "${ConnectHost}:$Port"; Connected = $false; ConnectionError = $null; Handshake = $null; HandshakeError = $null
+        CertThumbprint = $null; CertSubject = $null; CertNotAfter = $null; CertErrors = $null
+        ClientCertificateRequested = $false; Issuers = @(); SentCerts = @(); BuiltChain = @()
+    }
+    $socket = $null; $stream = $null; $ssl = $null
+    try {
+        $socket = [System.Net.Sockets.Socket]::new([System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Tcp)
+        $connect = $socket.BeginConnect($ConnectHost, $Port, $null, $null)
+        if (-not $connect.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($TimeoutSeconds))) { throw "No connection within $TimeoutSeconds seconds." }
+        $socket.EndConnect($connect)
+        $result.Connected = $true
+
+        $stream = [System.Net.Sockets.NetworkStream]::new($socket, $true)
+        $stream.ReadTimeout  = $TimeoutSeconds * 1000
+        $stream.WriteTimeout = $TimeoutSeconds * 1000
+        $ssl = [System.Net.Security.SslStream]::new($stream, $false,
+                    [System.Net.Security.RemoteCertificateValidationCallback]$validateServer,
+                    [System.Net.Security.LocalCertificateSelectionCallback]$selectClient)
+        try {
+            $ssl.AuthenticateAsClient($TlsHostName, $null, [System.Security.Authentication.SslProtocols]::Tls12, $false)
+            $result.Handshake = 'Completed'
+        } catch {
+            $result.Handshake = 'Ended by the server or failed'
+            $result.HandshakeError = & $messagesOf $_.Exception
+        }
+    } catch {
+        $result.ConnectionError = & $messagesOf $_.Exception
+    } finally {
+        if ($ssl)    { $ssl.Dispose() }
+        if ($stream) { $stream.Dispose() }
+        if ($socket) { $socket.Dispose() }
+    }
+
+    if ($state.ServerCert) {
+        $result.CertThumbprint = $state.ServerCert.Thumbprint
+        $result.CertSubject    = $state.ServerCert.Subject
+        $result.CertNotAfter   = $state.ServerCert.NotAfter.ToString('yyyy-MM-dd')
+        if ($state.PolicyErrors -and $state.PolicyErrors -ne [System.Net.Security.SslPolicyErrors]::None) { $result.CertErrors = [string]$state.PolicyErrors }
+    }
+    $result.ClientCertificateRequested = $state.Requested
+    $result.Issuers    = $state.Issuers
+    $result.SentCerts  = @(Get-ChainOrder -Certificates $state.Sent -LeafThumbprint $result.CertThumbprint)
+    $result.BuiltChain = $state.Built
+    return [pscustomobject]$result
+}
+
+function Get-ChainOrder {
+    # ExtraStore does not keep the order the server sent (seen reversed on a WAP), so sort by chain:
+    # server certificate first, then each issuer (subject = issuer of the previous one); unlinked certificates at the end
+    param($Certificates, [string]$LeafThumbprint)
+    $rest = [System.Collections.Generic.List[object]]::new()
+    foreach ($c in @($Certificates)) { if ($c) { $rest.Add($c) } }
+    $ordered = @()
+    $next = $rest | Where-Object { $_.Thumbprint -eq $LeafThumbprint } | Select-Object -First 1
+    while ($next) {
+        $ordered += $next
+        [void]$rest.Remove($next)
+        if ($next.Subject -eq $next.Issuer) { break }
+        $issuer = $next.Issuer
+        $next = $rest | Where-Object { $_.Subject -eq $issuer } | Select-Object -First 1
+    }
+    return @($ordered + @($rest))
+}
+
+function Get-ServerChainFindings {
+    # checks the certificates a server sent in the TLS handshake; returns warning lines (none if all is as expected)
+    # a certificate counts as root CA if it is self-signed (subject = issuer); a cross-signed CA with "Root" in its name is not
+    param([string]$Side, $Result)
+    $findings = @()
+    $sent = @($Result.SentCerts | Where-Object { $_ })
+    if ($sent.Count -eq 0) { return $findings }
+    $leaf = $sent | Where-Object { $_.Thumbprint -eq $Result.CertThumbprint } | Select-Object -First 1
+    if (-not $leaf) { $leaf = $sent[0] }
+    $isRoot = { param($c) $c.Subject -eq $c.Issuer }
+
+    if (& $isRoot $leaf) { $findings += "Warning: ${Side}: The server certificate is self-signed." }
+    foreach ($c in ($sent | Where-Object { $_.Thumbprint -ne $leaf.Thumbprint -and (& $isRoot $_) })) {
+        $findings += "Warning: ${Side}: The server also sends the root CA certificate '$(Get-IssuerShortName $c.Subject)'. Clients take the root CA from their own trusted root store, so it should not be sent."
+    }
+    if ($sent.Count -eq 1 -and -not (& $isRoot $leaf)) {
+        # only the server certificate: fine if it is issued directly by a root CA (root = issuing CA), checked with the chain built here
+        $built = @($Result.BuiltChain)
+        if ($built.Count -ge 3) {
+            $findings += "Warning: ${Side}: The server sends only its own certificate, not the certificate of its issuing CA '$(Get-IssuerShortName $built[1].Subject)'. Clients that do not have this CA certificate cannot build the chain."
+        } elseif ($built.Count -lt 2) {
+            $findings += "Warning: ${Side}: The server sends only its own certificate. Its issuing CA '$(Get-IssuerShortName $leaf.Issuer)' was not found on this computer, so it cannot be checked whether an issuing CA certificate is missing."
+        }
+    }
+    return $findings
+}
+
+function Get-IssuerShortName {
+    # short display name of an issuer DN: the CN, plus the DC parts in brackets (lab/enterprise CAs);
+    # if the CN only repeats the organisation, the OU is added; without CN the OU (or O) is used
+    param([string]$DistinguishedName)
+    $rdns = @($DistinguishedName -split ',(?=(?:[^"]*"[^"]*")*[^"]*$)' | ForEach-Object { $_.Trim() })
+    $value = { param($prefix) $r = $rdns | Where-Object { $_ -like "$prefix=*" } | Select-Object -First 1; if ($r) { $r.Substring($prefix.Length + 1).Trim('"') } }
+    $cn = & $value 'CN'; $ou = & $value 'OU'; $o = & $value 'O'
+    $dc = @($rdns | Where-Object { $_ -like 'DC=*' })
+    if (-not $cn) { if ($ou) { return $ou } elseif ($o) { return $o } else { return $DistinguishedName } }
+    if ($dc.Count) { return "$cn ($($dc -join ', '))" }
+    if ($o -and $cn -eq $o -and $ou) { return "$cn ($ou)" }
+    return $cn
+}
+
+function Format-ClientTlsComparison {
+    # Report part shared by the WAP and the farm check: TLS connection to the client certificate endpoint of several servers.
+    # Servers: list of @{ Label = name in the report; Column = short name for the issuer table; Result = Get-ClientTlsIssuerList;
+    #                     EmptyListNote = text shown when the server asks for a client certificate but sends an empty issuer list }
+    param([object[]]$Servers, [switch]$NumberedColumns)
+    # NumberedColumns: the issuer table uses 1, 2, 3 ... as column headers (many farm nodes), explained in a list above the table
+    if ($NumberedColumns) { for ($k = 0; $k -lt $Servers.Count; $k++) { $Servers[$k].Column = [string]($k + 1) } }
+    $w = 18   # label width
+    $out = @()
+
+    # side-by-side block: one row per property, one column per server
+    $cell = {
+        param($r, $what)
+        switch ($what) {
+            'Connected to'       { $r.Endpoint }
+            'Connection'         { if ($r.Connected) { 'Connected' } else { 'Failed' } }
+            'TLS handshake'      { if ($r.Handshake) { $r.Handshake } else { 'not started' } }
+            'Server certificate' { if ($r.CertThumbprint) { $r.CertThumbprint } else { 'not received' } }
+            'Valid until'        { if ($r.CertNotAfter) { $r.CertNotAfter } else { 'not received' } }
+            'Client cert asked'  { if (-not $r.Connected) { 'not known' } elseif ($r.ClientCertificateRequested) { 'yes' } else { 'no' } }
+            'Issuers sent'       { if ($r.ClientCertificateRequested) { [string]$r.Issuers.Count } else { 'none' } }
+        }
+    }
+    $rows = 'Connected to', 'Connection', 'TLS handshake', 'Server certificate', 'Valid until', 'Client cert asked', 'Issuers sent'
+    $widths = @($Servers | ForEach-Object { $s = $_; @($rows | ForEach-Object { (& $cell $s.Result $_).Length }) + $s.Label.Length } | Measure-Object -Maximum)
+    $colWidth = [math]::Max(15, $widths[0].Maximum + 2)
+    $out += ''
+    $out += (' ' * ($w + 3)) + (($Servers | ForEach-Object { $_.Label.PadRight($colWidth) }) -join '').TrimEnd()
+    # dashes under the label column and under each server column
+    $out += ('-' * $w) + '   ' + (($Servers | ForEach-Object { ('-' * ($colWidth - 2)).PadRight($colWidth) }) -join '').TrimEnd()
+    foreach ($row in $rows) {
+        $out += (('{0,-' + $w + '} : ') -f $row) + (($Servers | ForEach-Object { (& $cell $_.Result $row).PadRight($colWidth) }) -join '').TrimEnd()
+    }
+
+    # details that do not fit into the columns
+    $notes = @()
+    foreach ($s in $Servers) {
+        if ($s.Result.ConnectionError) { $notes += "$($s.Label): connection error: $($s.Result.ConnectionError)" }
+        if ($s.Result.HandshakeError)  { $notes += "$($s.Label): TLS handshake: $($s.Result.HandshakeError)" }
+        if ($s.Result.CertErrors)      { $notes += "$($s.Label): server certificate validation errors: $($s.Result.CertErrors)" }
+        if ($s.Result.ClientCertificateRequested -and $s.Result.Issuers.Count -eq 0) { $notes += "$($s.Label): empty issuer list. $($s.EmptyListNote)" }
+    }
+    if ($notes.Count) { $out += ''; $out += $notes }
+
+    # certificates sent by each server in the TLS handshake, in chain order (server certificate first);
+    # a server that sends the same certificates as one listed before gets one line
+    $out += ''
+    $listed = @()
+    foreach ($s in $Servers) {
+        $sent = @($s.Result.SentCerts | Where-Object { $_ })
+        $same = $null
+        if ($sent.Count) { $same = $listed | Where-Object { ($_.Result.SentCerts.Thumbprint -join ',') -eq ($sent.Thumbprint -join ',') } | Select-Object -First 1 }
+        if ($sent.Count -eq 0) { $out += "Certificates sent by $($s.Label): none received" }
+        elseif ($same) { $out += "Certificates sent by $($s.Label): the same $($sent.Count) certificates as $($same.Label)" }
+        else {
+            $out += "Certificates sent by $($s.Label): $($sent.Count)"
+            $nameWidth = [math]::Max(10, ($sent | ForEach-Object { (Get-IssuerShortName $_.Subject).Length } | Measure-Object -Maximum).Maximum + 2)
+            $i = 0
+            foreach ($c in $sent) { $i++; $out += ('  {0,-3}{1,-' + $nameWidth + '}issued by {2}') -f $i, (Get-IssuerShortName $c.Subject), (Get-IssuerShortName $c.Issuer) }
+            $listed += $s
+        }
+    }
+    $findings = @()
+    foreach ($s in $Servers) { $findings += Get-ServerChainFindings $s.Label $s.Result }
+
+    # compare the servers that sent an issuer list (at least two); the others are named in the result
+    $allOrBoth = if ($Servers.Count -eq 2) { 'both servers' } else { 'all servers' }
+    $missingList = @($Servers | Where-Object { -not $_.Result.ClientCertificateRequested })
+    $Servers = @($Servers | Where-Object { $_.Result.ClientCertificateRequested })
+    if ($Servers.Count -lt 2) {
+        $findings += "Comparison skipped. The issuer list was not received from $allOrBoth."
+        $out += ''
+        $out += Format-ReportLines 'Result' ($findings -join "`r`n") 6
+        return $out
+    }
+    if ($missingList.Count) {
+        $findings += "Warning: Not compared, no issuer list received: $(($missingList | ForEach-Object { $_.Label }) -join ', ')."
+        $allOrBoth = if ($Servers.Count -eq 2) { 'both compared servers' } else { 'all compared servers' }
+    }
+
+    # issuer table, one yes/no column per server: issuers not sent by every server first, then the shared ones;
+    # Select-Object -Unique compares case-sensitively, like -ccontains below (Sort-Object -Unique would not)
+    $all = @($Servers | ForEach-Object { $_.Result.Issuers } | Select-Object -Unique)
+    $entries = foreach ($dn in $all) {
+        $in = @($Servers | ForEach-Object { $_.Result.Issuers -ccontains $dn })
+        $pattern = ($in | ForEach-Object { if ($_) { 'y' } else { 'n' } }) -join ''
+        [pscustomobject]@{ Dn = $dn; Name = Get-IssuerShortName $dn; In = $in; Shared = $pattern -notmatch 'n'; Pattern = $pattern }
+    }
+    # two different DNs with the same short name: show the full DN for those
+    $entries | Group-Object Name | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Group | ForEach-Object { $_.Name = $_.Dn } }
+    # with two servers: issuers only on the first, then only on the second, then the shared ones
+    $entries = @($entries | Sort-Object Shared, @{ Expression = 'Pattern'; Descending = $true }, Name)
+    if ($entries.Count) {
+        $nameWidth = [math]::Max(6, ($entries | ForEach-Object { $_.Name.Length } | Measure-Object -Maximum).Maximum + 2)
+        $cols = @($Servers | ForEach-Object { [math]::Max(5, $_.Column.Length + 2) })
+        $out += ''
+        if ($NumberedColumns) {
+            $first = $true
+            foreach ($s in $Servers) { $out += $(if ($first) { 'Columns: ' } else { '         ' }) + "$($s.Column) = $($s.Label)"; $first = $false }
+            $out += ''
+        }
+        $line = 'Issuer'.PadRight($nameWidth)
+        for ($k = 0; $k -lt $Servers.Count; $k++) { $line += $Servers[$k].Column.PadRight($cols[$k]) }
+        $out += $line.TrimEnd()
+        $line = ('-' * ($nameWidth - 2)).PadRight($nameWidth)
+        for ($k = 0; $k -lt $Servers.Count; $k++) { $line += ('-' * ($cols[$k] - 2)).PadRight($cols[$k]) }
+        $out += $line.TrimEnd()
+        foreach ($e in $entries) {
+            $line = $e.Name.PadRight($nameWidth)
+            for ($k = 0; $k -lt $Servers.Count; $k++) { $line += $(if ($e.In[$k]) { 'yes' } else { 'no' }).PadRight($cols[$k]) }
+            $out += $line.TrimEnd()
+        }
+    }
+
+    # an empty issuer list is not expected; the causes are listed in the notes above
+    $empty = @($Servers | Where-Object { $_.Result.Issuers.Count -eq 0 })
+    if ($empty.Count -eq $Servers.Count) {
+        $result = "Warning: The issuer list of $allOrBoth is empty."
+    } elseif ($empty.Count) {
+        $result = ($empty | ForEach-Object { "Warning: $($_.Label) sends an empty issuer list." }) -join "`r`n"
+    } elseif (@($entries | Where-Object { -not $_.Shared }).Count -eq 0) {
+        $result = "Success: The issuer lists of $allOrBoth are the same ($($all.Count) issuer(s))."
+    } else {
+        $result = "Warning: The servers send different issuer lists."
+        for ($k = 0; $k -lt $Servers.Count; $k++) {
+            $missing = @($entries | Where-Object { -not $_.In[$k] }).Count
+            if ($missing) { $result += "`r`n$($Servers[$k].Label): $missing issuer(s) missing that other servers send." }
+        }
+    }
+    $out += ''
+    $out += Format-ReportLines 'Result' ((@($result) + $findings) -join "`r`n") 6
+    return $out
+}
+
+function Get-SendTrustedIssuerListText {
+    # value of SendTrustedIssuerList on this computer, for the empty issuer list notes
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL')
+    $val = $null
+    if ($key) { try { $val = $key.GetValue('SendTrustedIssuerList') } finally { $key.Dispose() } }
+    if ($null -eq $val) { 'not set' } else { [string]$val }
+}
+
+function Get-ClientTlsEndpointName {
+    # TlsClientPort 443 -> certauth.<farm name>, other ports (e.g. 49443) -> <farm name>
+    param([string]$FarmName, [int]$Port)
+    if ($Port -eq 443) { "certauth.$FarmName" } else { $FarmName }
+}
+
+function Test-WapAdfsClientTlsCtl {
+    # Compares the issuer list (CTL) for client certificate authentication of the AD FS backend and of this WAP.
+    # Only relevant on a WAP server. Endpoint from the proxy configuration (WMI root/ADFS, ProxyService).
+    param([int]$TimeoutSeconds = 10)
+    $w = 18   # label width
+    $out = @('Client certificate issuer list (CTL)')
+
+    try {
+        $proxy = Get-CimInstance -Namespace root/ADFS -ClassName ProxyService -ErrorAction Stop
+    } catch {
+        $out += Format-ReportLines 'Result' "Error: Could not read the proxy configuration from WMI (root/ADFS, ProxyService): $($_.Exception.Message)" $w
+        return $out
+    }
+    if ([string]::IsNullOrEmpty($proxy.HostName) -or -not $proxy.TlsClientPort) {
+        $out += Format-ReportLines 'Result' "Error: WMI (root/ADFS, ProxyService) returned no farm name or no TlsClientPort. The proxy trust may not be established." $w
+        return $out
+    }
+    $port    = [int]$proxy.TlsClientPort
+    $tlsHost = Get-ClientTlsEndpointName $proxy.HostName $port
+    $out += Format-ReportLines 'Farm name' $proxy.HostName $w
+    $out += Format-ReportLines 'Endpoint'  "${tlsHost}:$port (TlsClientPort $port)" $w
+
+    $schannelKey = 'HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL'
+    $servers = @(
+        @{ Label = 'AD FS backend'; Column = 'Backend'
+           Result = Get-ClientTlsIssuerList -ConnectHost $tlsHost -Port $port -TlsHostName $tlsHost -TimeoutSeconds $TimeoutSeconds
+           # TLS inspection only applies to the backend connection; the WAP is reached over 127.0.0.1
+           EmptyListNote = "Possible causes: TLS inspection between this WAP and the AD FS backend, or SendTrustedIssuerList = 0 on the AD FS backend ($schannelKey)." }
+        @{ Label = "This WAP ($env:COMPUTERNAME)"; Column = "WAP ($env:COMPUTERNAME)"
+           Result = Get-ClientTlsIssuerList -ConnectHost '127.0.0.1' -Port $port -TlsHostName $tlsHost -TimeoutSeconds $TimeoutSeconds
+           EmptyListNote = "Possible cause: SendTrustedIssuerList = 0 ($schannelKey). Value on this WAP: $(Get-SendTrustedIssuerListText)." }
+    )
+    $out += Format-ClientTlsComparison -Servers $servers
+    return $out
+}
+
+function Test-AdfsFarmClientTlsCtl {
+    # Compares the issuer list (CTL) for client certificate authentication of all AD FS farm nodes.
+    # Runs on the primary node of AD FS 2016 or later (Get-AdfsFarmInformation); needs the running AD FS service.
+    # Endpoint from Get-AdfsProperties (TlsClientPort), not from the http.sys bindings: certauth.<farm>:443 and
+    # <farm>:49443 can both be registered. Each node is reached by its FQDN, with the endpoint name in the TLS handshake (SNI).
+    param([int]$TimeoutSeconds = 10)
+    $w = 18   # label width
+    $out = @('Client certificate issuer list (CTL) of the farm nodes')
+
+    try {
+        $props = Get-AdfsProperties -ErrorAction Stop
+        $nodes = @((Get-AdfsFarmInformation -ErrorAction Stop).FarmNodes | ForEach-Object { $_.FQDN } | Where-Object { $_ } | Sort-Object -Unique)
+    } catch {
+        $out += Format-ReportLines 'Result' "Error: Could not read the farm configuration (Get-AdfsProperties, Get-AdfsFarmInformation): $($_.Exception.Message)" $w
+        return $out
+    }
+    if ([string]::IsNullOrEmpty($props.HostName) -or -not $props.TlsClientPort) {
+        $out += Format-ReportLines 'Result' "Error: Get-AdfsProperties returned no farm name (HostName) or no TlsClientPort." $w
+        return $out
+    }
+    $port    = [int]$props.TlsClientPort
+    $tlsHost = Get-ClientTlsEndpointName $props.HostName $port
+    $out += Format-ReportLines 'Farm name'  $props.HostName $w
+    $out += Format-ReportLines 'Endpoint'   "${tlsHost}:$port (TlsClientPort $port)" $w
+    $out += Format-ReportLines 'Farm nodes' ($nodes -join ', ') $w
+    if ($nodes.Count -lt 2) {
+        $out += Format-ReportLines 'Result' "Test skipped. The farm has only one node, there is nothing to compare." $w
+        return $out
+    }
+
+    $schannelKey = 'HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL'
+    $servers = foreach ($fqdn in $nodes) {
+        $isThis = $fqdn.Split('.')[0] -eq $env:COMPUTERNAME
+        $note = "Possible cause: SendTrustedIssuerList = 0 on that node ($schannelKey)."
+        if ($isThis) { $note += " Value on this server: $(Get-SendTrustedIssuerListText)." }
+        @{ Label  = if ($isThis) { "$fqdn (this server)" } else { $fqdn }
+           Column = $fqdn.Split('.')[0]
+           Result = Get-ClientTlsIssuerList -ConnectHost $fqdn -Port $port -TlsHostName $tlsHost -TimeoutSeconds $TimeoutSeconds
+           EmptyListNote = $note }
+    }
+    $out += Format-ClientTlsComparison -Servers @($servers) -NumberedColumns
+    return $out
+}
+#endregion
+
 Function Get-ServiceState {
     # service status as text (Running, Stopped, StartPending, ...); NotFound if the service does not exist
     param([string]$Name)
@@ -3610,22 +4102,86 @@ Function Get-ServiceState {
     finally { $svc.Dispose() }
 }
 
+Function Get-ServiceStartType {
+    # start type as text (Automatic, Manual, Disabled, ...); "unknown" if it cannot be read
+    param([string]$Name)
+    $svc = New-Object System.ServiceProcess.ServiceController($Name)
+    # get_StartType() for the same reason as get_Status() in Get-ServiceState
+    try { return [string]$svc.get_StartType() }
+    catch { return 'unknown' }
+    finally { $svc.Dispose() }
+}
+
 Function Get-ADFSConfig {
 
     Push-Location $TraceDir
-    if ($isproxy) { # ADFS proxy 2012
-	    if ($WinVer -eq [Version]"6.2.9200" ) {
-		    Get-AdfsProxyProperties | format-list * | Out-file "Get-AdfsProxyProperties.txt"
-	    }
-	    else { # Web Application Proxy 2012 R2 and later
-		    Get-WebApplicationProxyApplication | format-list * | Out-file "Get-WebApplicationProxyApplication.txt"
-		    Get-WebApplicationProxyAvailableADFSRelyingParty | format-list * | Out-file "Get-WebApplicationProxyAvailableADFSRelyingParty.txt"
-		    Get-WebApplicationProxyConfiguration | format-list * | Out-file "Get-WebApplicationProxyConfiguration.txt"
-		    Get-WebApplicationProxyHealth | format-list * | Out-file "Get-WebApplicationProxyHealth.txt"
-		    Get-WebApplicationProxySslCertificate | format-list * | Out-file "Get-WebApplicationProxySslCertificate.txt"
+    if ($isproxy) {
+        # The service state is information only: with a valid proxy trust the proxy cmdlets read the configuration
+        # from the AD FS backend, so they can return data even with the local services stopped. All cmdlets always run.
+        $adfsState = Get-ServiceState -Name 'adfssrv'
+        $adfsStateText = if ($adfsState -eq 'NotFound') { 'not installed' } else { $adfsState }
+        $statusText = "AD FS service (adfssrv): $adfsStateText"
+        if ($adfsState -ne 'Running') {
+            Write-Host "The AD FS service (adfssrv) is $adfsStateText. The proxy does not work without it." -ForegroundColor Yellow
+        }
+
+        $proxyCmdlets = @()
+        if ($WinVer -eq [Version]"6.2.9200" ) { # ADFS proxy 2012
+            $proxyCmdlets = @('Get-AdfsProxyProperties')
+        }
+        else { # Web Application Proxy 2012 R2 and later: application publishing runs in its own service
+            $wapState = Get-ServiceState -Name 'appproxysvc'
+            $wapStateText = if ($wapState -eq 'NotFound') { 'not installed' } else { $wapState }
+            $statusText += "`r`nWeb Application Proxy service (appproxysvc): $wapStateText"
+            if ($wapState -ne 'Running') {
+                Write-Host "The Web Application Proxy service (appproxysvc) is $wapStateText. Client devices cannot access published web applications." -ForegroundColor Yellow
+            }
+            # appproxyctrl retrieves the configuration from AD FS and configures HTTP.sys for appproxysvc.
+            # appproxysvc starts it when needed, so "Stopped" alone is not a fault; "Disabled" is.
+            $ctrlState = Get-ServiceState -Name 'appproxyctrl'
+            if ($ctrlState -eq 'NotFound') {
+                $statusText += "`r`nWeb Application Proxy Controller service (appproxyctrl): not installed"
+            } else {
+                $ctrlStartType = Get-ServiceStartType -Name 'appproxyctrl'
+                $statusText += "`r`nWeb Application Proxy Controller service (appproxyctrl): $ctrlState, start type $ctrlStartType"
+                if ($ctrlStartType -eq 'Disabled') {
+                    Write-Host "The Web Application Proxy Controller service (appproxyctrl) is disabled. Client devices cannot access published web applications." -ForegroundColor Yellow
+                }
+            }
+            $proxyCmdlets = @(
+                'Get-WebApplicationProxyApplication'
+                'Get-WebApplicationProxyAvailableADFSRelyingParty'
+                'Get-WebApplicationProxyConfiguration'
+                'Get-WebApplicationProxyHealth'
+                'Get-WebApplicationProxySslCertificate'
+            )
+        }
+        $statusText | Out-File "ADFS-ServiceStatus.txt"
+
+        # one call per cmdlet; an error goes into the cmdlet's file instead of the console
+        $failedCmdlets = @()
+        foreach ($cmd in $proxyCmdlets) {
+            try {
+                & $cmd -ErrorAction Stop | format-list * | Out-File "$cmd.txt"
+            } catch {
+                "Error: $cmd failed.`r`n$($_.Exception.Message)" | Out-File "$cmd.txt"
+                $failedCmdlets += $cmd
+            }
+        }
+        if ($failedCmdlets.Count -gt 0) {
+            Write-Host "$($failedCmdlets.Count) proxy configuration cmdlet(s) failed: $($failedCmdlets -join ', '). The error is written to the file of each cmdlet." -ForegroundColor Yellow
+        }
+
+        if ($WinVer -ne [Version]"6.2.9200" ) {
+            # appended to the configuration file written by the loop
             Test-HTTP2Disablement | Out-File "Get-WebApplicationProxyConfiguration.txt" -Append
+            # time skew and client certificate issuer list (CTL) compared with the AD FS backend; an unexpected error goes into the file
+            try { Test-WapAdfsTimeSkew | Out-File "Get-WebApplicationProxyAdfsTimeSkew.txt" }
+            catch { "Error: Test-WapAdfsTimeSkew failed.`r`n$($_.Exception.Message)" | Out-File "Get-WebApplicationProxyAdfsTimeSkew.txt" }
+            try { Test-WapAdfsClientTlsCtl | Out-File "Get-WebApplicationProxyClientTlsCtl.txt" }
+            catch { "Error: Test-WapAdfsClientTlsCtl failed.`r`n$($_.Exception.Message)" | Out-File "Get-WebApplicationProxyClientTlsCtl.txt" }
             copy-item -path "$env:windir\ADFS\Config\Microsoft.IdentityServer.ProxyService.exe.config" -Destination $TraceDir
-		}
+        }
     }
     else {
         # The AD FS cmdlets need the running service. All of them except Get-AdfsSyncProperties are primary-only,
@@ -3656,71 +4212,86 @@ Function Get-ADFSConfig {
         }
         $statusText | Out-File "ADFS-ServiceStatus.txt"
 
-        # ADFS 2012 and later (all versions)
-        if ($isPrimary) {
-            Get-AdfsAttributeStore | format-list * | Out-file "Get-AdfsAttributeStore.txt"
-            Get-AdfsCertificate | format-list * | Out-file "Get-AdfsCertificate.txt"
-            Get-AdfsClaimDescription | format-list * | Out-file "Get-AdfsClaimDescription.txt"
-            Get-AdfsClaimsProviderTrust | format-list * | Out-file "Get-AdfsClaimsProviderTrust.txt"
-            Get-AdfsEndpoint | format-list * | Out-file "Get-AdfsEndpoint.txt"
-            Get-AdfsProperties | format-list * | Out-file "Get-AdfsProperties.txt"
-            Get-AdfsRelyingPartyTrust | format-list * | Out-file "Get-AdfsRelyingPartyTrust.txt"
+        # AD FS configuration cmdlets, one file "<Cmdlet>.txt" each.
+        # MinVersion: first Windows version with the cmdlet (6.2.9200 = 2012, 6.3.9600 = 2012 R2, 10.0.14393 = 2016, 10.0.17763 = 2019).
+        # PrimaryOnly: farm configuration, read on the primary node only. These need the running service; with the service
+        # not running $isPrimary is $false, so they are skipped. PrimaryOnly = $false runs on every node and regardless of the service.
+        $adfsConfigCmdlets = @(
+            @{ Cmdlet = 'Get-AdfsAttributeStore';                       MinVersion = '6.2.9200';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsCertificate';                          MinVersion = '6.2.9200';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsClaimDescription';                     MinVersion = '6.2.9200';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsClaimsProviderTrust';                  MinVersion = '6.2.9200';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsEndpoint';                             MinVersion = '6.2.9200';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsProperties';                           MinVersion = '6.2.9200';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsRelyingPartyTrust';                    MinVersion = '6.2.9200';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsSslCertificate';                       MinVersion = '6.2.9200';   PrimaryOnly = $false }  # http.sys, no service needed
+            @{ Cmdlet = 'Get-AdfsAdditionalAuthenticationRule';         MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsAuthenticationProvider';               MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsAuthenticationProviderWebContent';     MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsClient';                               MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsGlobalAuthenticationPolicy';           MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsGlobalWebContent';                     MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsNonClaimsAwareRelyingPartyTrust';      MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsRelyingPartyWebContent';               MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsWebApplicationProxyRelyingPartyTrust'; MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsWebConfig';                            MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsWebTheme';                             MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsAccessControlPolicy';                  MinVersion = '10.0.14393'; PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsApplicationGroup';                     MinVersion = '10.0.14393'; PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsApplicationPermission';                MinVersion = '10.0.14393'; PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsCertificateAuthority';                 MinVersion = '10.0.14393'; PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsClaimsProviderTrustsGroup';            MinVersion = '10.0.14393'; PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsFarmInformation';                      MinVersion = '10.0.14393'; PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsLocalClaimsProviderTrust';             MinVersion = '10.0.14393'; PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsNativeClientApplication';              MinVersion = '10.0.14393'; PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsRegistrationHosts';                    MinVersion = '10.0.14393'; PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsRelyingPartyTrustsGroup';              MinVersion = '10.0.14393'; PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsScopeDescription';                     MinVersion = '10.0.14393'; PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsServerApplication';                    MinVersion = '10.0.14393'; PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsTrustedFederationPartner';             MinVersion = '10.0.14393'; PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsWebApiApplication';                    MinVersion = '10.0.14393'; PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsRelyingPartyWebTheme';                 MinVersion = '10.0.14393'; PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsDirectoryProperties';                  MinVersion = '10.0.17763'; PrimaryOnly = $true  }
+        )
+
+        # one call per cmdlet; an error goes into the cmdlet's file instead of the console
+        $failedCmdlets = @()
+        foreach ($c in $adfsConfigCmdlets) {
+            if ($WinVer -lt [Version]$c.MinVersion) { continue }
+            if ($c.PrimaryOnly -and -not $isPrimary) { continue }
+            $file = "$($c.Cmdlet).txt"
+            try {
+                & $c.Cmdlet -ErrorAction Stop | format-list * | Out-File $file
+            } catch {
+                "Error: $($c.Cmdlet) failed.`r`n$($_.Exception.Message)" | Out-File $file
+                $failedCmdlets += $c.Cmdlet
+            }
+        }
+        if ($failedCmdlets.Count -gt 0) {
+            Write-Host "$($failedCmdlets.Count) AD FS configuration cmdlet(s) failed: $($failedCmdlets -join ', '). The error is written to the file of each cmdlet." -ForegroundColor Yellow
+        }
+
+        # calls that do not fit the table (other output format or file, script functions)
+        if ($isPrimary -and $WinVer -ge [Version]"6.3.9600") {
+            # WiaSupportedUserAgents exists from ADFS 2012 R2 on; appended to the properties file written by the loop
+            Test-WiaSupportedUserAgents | format-list * | Out-file "Get-AdfsProperties.txt" -Append
+        }
+        if ($isPrimary -and $WinVer -ge [Version]"10.0.14393") {
+            # client certificate issuer list (CTL) of all farm nodes compared; farm nodes from Get-AdfsFarmInformation (AD FS 2016 and later)
+            try { Test-AdfsFarmClientTlsCtl | Out-File "Get-AdfsFarmClientTlsCtl.txt" }
+            catch { "Error: Test-AdfsFarmClientTlsCtl failed.`r`n$($_.Exception.Message)" | Out-File "Get-AdfsFarmClientTlsCtl.txt" }
         }
         if ($null -ne $syncProperties) { $syncProperties | format-list * | Out-file "Get-AdfsSyncProperties.txt" }
-        Get-AdfsSslCertificate | format-list * | Out-file "Get-AdfsSslCertificate.txt"
         Get-ServiceAccountDetails | format-list * | Out-file "Get-ServiceAccountDetails.txt"
 
-        # ADFS 2012 R2 and later (consolidated: these were listed twice, in a 2012 R2 block and in the 2016+ block)
         if ($WinVer -ge [Version]"6.3.9600") {
-            if ($isPrimary) {
-                # WiaSupportedUserAgents exists from ADFS 2012 R2 on; appended to the properties file written above
-                Test-WiaSupportedUserAgents | format-list * | Out-file "Get-AdfsProperties.txt" -Append
-                Get-AdfsAdditionalAuthenticationRule | format-list * | Out-file "Get-AdfsAdditionalAuthenticationRule.txt"
-                Get-AdfsAuthenticationProvider | format-list * | Out-file "Get-AdfsAuthenticationProvider.txt"
-                Get-AdfsAuthenticationProviderWebContent | format-list * | Out-file "Get-AdfsAuthenticationProviderWebContent.txt"
-                Get-AdfsClient | format-list * | Out-file "Get-AdfsClient.txt"
-                Get-AdfsGlobalAuthenticationPolicy | format-list * | Out-file "Get-AdfsGlobalAuthenticationPolicy.txt"
-                Get-AdfsGlobalWebContent | format-list * | Out-file "Get-AdfsGlobalWebContent.txt"
-                Get-AdfsNonClaimsAwareRelyingPartyTrust | format-list * | Out-file "Get-AdfsNonClaimsAwareRelyingPartyTrust.txt"
-                Get-AdfsRelyingPartyWebContent | format-list * | Out-file "Get-AdfsRelyingPartyWebContent.txt"
-                Get-AdfsWebApplicationProxyRelyingPartyTrust | format-list * | Out-file "Get-AdfsWebApplicationProxyRelyingPartyTrust.txt"
-                Get-AdfsWebConfig | format-list * | Out-file "Get-AdfsWebConfig.txt"
-                Get-AdfsWebTheme | format-list * | Out-file "Get-AdfsWebTheme.txt"
-            }
             copy-item -path "$env:windir\ADFS\Microsoft.IdentityServer.ServiceHost.Exe.Config" -Destination $TraceDir
             Get-DRSConfig -ServiceRunning ($svcState -eq 'Running') -StateText $stateText
         }
-
-        # ADFS 2016 and later only (must not run on 2012 / 2012 R2)
         if ($WinVer -ge [Version]"10.0.14393") {
-            if ($isPrimary) {
-                Get-AdfsAccessControlPolicy | format-list * | Out-file "Get-AdfsAccessControlPolicy.txt"
-                Get-AdfsApplicationGroup | format-list * | Out-file "Get-AdfsApplicationGroup.txt"
-                Get-AdfsApplicationPermission | format-list * | Out-file "Get-AdfsApplicationPermission.txt"
-                Get-AdfsCertificateAuthority | format-list * | Out-file "Get-AdfsCertificateAuthority.txt"
-                Get-AdfsClaimsProviderTrustsGroup | format-list * | Out-file "Get-AdfsClaimsProviderTrustsGroup.txt"
-                Get-AdfsFarmInformation | format-list * | Out-file "Get-AdfsFarmInformation.txt"
-                Get-AdfsLocalClaimsProviderTrust | format-list * | Out-file "Get-AdfsLocalClaimsProviderTrust.txt"
-                Get-AdfsNativeClientApplication | format-list * | Out-file "Get-AdfsNativeClientApplication.txt"
-                Get-AdfsRegistrationHosts | format-list * | Out-file "Get-AdfsRegistrationHosts.txt"
-                Get-AdfsRelyingPartyTrustsGroup | format-list * | Out-file "Get-AdfsRelyingPartyTrustsGroup.txt"
-                Get-AdfsScopeDescription | format-list * | Out-file "Get-AdfsScopeDescription.txt"
-                Get-AdfsServerApplication | format-list * | Out-file "Get-AdfsServerApplication.txt"
-                Get-AdfsTrustedFederationPartner | format-list * | Out-file "Get-AdfsTrustedFederationPartner.txt"
-                Get-AdfsWebApiApplication | format-list * | Out-file "Get-AdfsWebApiApplication.txt"
-                Get-AdfsRelyingPartyWebTheme | format-list * | Out-file "Get-AdfsRelyingPartyWebTheme.txt"
-            }
             Get-ADFSAzureMfaAdapterConfig |format-list | Out-file "Get-ADFSAzureMfaAdapterconfig.txt"
-
-            ##coming soon: WHFB Cert Trust Information
-
-            # ADFS 2019 and later only
-            if ($WinVer -ge [Version]"10.0.17763") {
-                if ($isPrimary) {
-                    Get-AdfsDirectoryProperties | format-list * | Out-file "Get-AdfsDirectoryProperties.txt"
-                }
-            }
         }
+        ##coming soon: WHFB Cert Trust Information
     }
     Pop-Location
 }
@@ -3758,8 +4329,11 @@ Function Get-DRSConfig {
     # both DRS cmdlets need the running AD FS service; the DRS object lookup in AD below does not
     param([bool]$ServiceRunning, [string]$StateText)
 		if ($ServiceRunning) {
-			Get-AdfsDeviceRegistrationUpnSuffix | format-list * | Out-file "Get-AdfsDeviceRegistrationUpnSuffix.txt"
-			Try { $drs= Get-AdfsDeviceRegistration; $drs| Out-file "Get-AdfsDeviceRegistration.txt" }  Catch { $_.Exception.Message | Out-file "Get-AdfsDeviceRegistration.txt" }
+			# errors go into the file, same as in the cmdlet loop of Get-ADFSConfig
+			try { Get-AdfsDeviceRegistrationUpnSuffix -ErrorAction Stop | format-list * | Out-file "Get-AdfsDeviceRegistrationUpnSuffix.txt" }
+			catch { "Error: Get-AdfsDeviceRegistrationUpnSuffix failed.`r`n$($_.Exception.Message)" | Out-file "Get-AdfsDeviceRegistrationUpnSuffix.txt" }
+			try { Get-AdfsDeviceRegistration -ErrorAction Stop | Out-file "Get-AdfsDeviceRegistration.txt" }
+			catch { "Error: Get-AdfsDeviceRegistration failed.`r`n$($_.Exception.Message)`r`n" | Out-file "Get-AdfsDeviceRegistration.txt" }
 		} else {
 			"Get-AdfsDeviceRegistration skipped: the AD FS service is $StateText.`r`n" | Out-file "Get-AdfsDeviceRegistration.txt"
 		}

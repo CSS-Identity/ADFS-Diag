@@ -150,6 +150,7 @@ Zip ファイルダウンロードするには、緑色の「code」ボタンを
 | Get-AdfsDirectoryProperties.txt | 認証を許可された UPN サフィックス/NetBIOS 名の一覧 (2019+)  |
 | Get-AdfsEndpoint.txt | AD FS エンドポイントの構成一覧 (有効 / 無効含む) |
 | Get-AdfsFarmInformation.txt | AD FS ファーム ノードの一覧 |
+| Get-AdfsFarmClientTlsCtl.txt | プライマリ ノード、Windows Server 2016 以降: 各ファーム ノードのクライアント証明書エンドポイント (TlsClientPort) への TLS 接続。各ノードが送信する証明書の一覧と、ノード間の発行者リスト (CTL) の比較 |
 | Get-AdfsGlobalAuthenticationPolicy.txt | AD FS の認証ハンドラーの構成 |
 | Get-AdfsGlobalWebContent.txt | 共通した AD FS の Web カスタマイズ設定に関する情報 |
 | Get-AdfsLocalClaimsProviderTrust.txt | ローカル クレーム プロバイダー (AD 組み込みおよび LDAP クレーム プロバイダー) の一覧 |
@@ -179,6 +180,7 @@ Zip ファイルダウンロードするには、緑色の「code」ボタンを
 | Get-WebApplicationProxyHealth.txt | Web Application Proxy サーバーの健全性状態 |
 | Get-WebApplicationProxySslCertificate.txt | フェデレーション サーバー プロキシ用の SSL 証明書のバインディング情報 |
 | Get-WebApplicationProxyAdfsTimeSkew.txt | バックエンドの AD FS への呼び出しを行った際に生じた時間差の確認結果 |
+| Get-WebApplicationProxyClientTlsCtl.txt | AD FS バックエンドとこの WAP のクライアント証明書エンドポイント (TlsClientPort) への TLS 接続。各サーバーが送信する証明書の一覧と、発行者リスト (CTL) の比較 |
 | HOSTNAME-Microsoft.IdentityServer.ProxyService.exe.config | プロキシ サービスの構成ファイル |
 | transcript_output.txt | スクリプト実行に関する診断/テレメトリ情報 |
 | Wid \ error<int>.log | WID エラーログ (WID 展開時のみ収集、ファイルの累積サイズが 10MB 以下の場合) |
