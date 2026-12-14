@@ -3606,17 +3606,6 @@ function Get-ServiceAccountDetails {
 }
 
 #region WAP / farm TLS and time checks
-# Both Test-* functions return plain text lines, ready for the console or Out-File (use -Width 200 for files).
-
-function Format-ReportLines {
-    # "Label : value" with continuation lines of the value indented under the value
-    param([string]$Label, [string]$Value, [int]$LabelWidth)
-    $indent = ' ' * ($LabelWidth + 3)
-    $parts = $Value -split "`r?`n"
-    $out = @(('{0,-' + $LabelWidth + '} : {1}') -f $Label, $parts[0])
-    foreach ($p in ($parts | Select-Object -Skip 1)) { $out += $indent + $p }
-    $out
-}
 
 function Test-WapAdfsTimeSkew {
     # Compares the system time of this WAP with the AD FS backend. Only relevant on a WAP server.
@@ -3716,6 +3705,17 @@ function Test-WapAdfsTimeSkew {
     return $out
 }
 
+#region TLS helper functions
+function Format-ReportLines {
+    # "Label : value" with continuation lines of the value indented under the value
+    param([string]$Label, [string]$Value, [int]$LabelWidth)
+    $indent = ' ' * ($LabelWidth + 3)
+    $parts = $Value -split "`r?`n"
+    $out = @(('{0,-' + $LabelWidth + '} : {1}') -f $Label, $parts[0])
+    foreach ($p in ($parts | Select-Object -Skip 1)) { $out += $indent + $p }
+    $out
+}
+
 function Get-ClientTlsIssuerList {
     # Opens a TLS 1.2 connection and records the issuer list (CTL) the server sends when it asks for a client certificate.
     # No client certificate is sent, so the server may end the handshake afterwards; the issuer list is already known then.
@@ -3725,7 +3725,7 @@ function Get-ClientTlsIssuerList {
         [string]$TlsHostName,      # name sent in the TLS handshake (SNI); selects the certificate binding on the server
         [int]$TimeoutSeconds = 10
     )
-    $state = @{ Requested = $false; Issuers = @(); ServerCert = $null; PolicyErrors = $null; Sent = @(); Built = @() }
+    $state = @{ Requested = $false; SelectCalls = 0; Issuers = @(); ServerCert = $null; PolicyErrors = $null; Sent = @(); Built = @() }
 
     # server certificate: accepted in any case, the validation result is only recorded.
     # ChainPolicy.ExtraStore holds the certificates the server sent in the handshake (checked against the lab WAP:
@@ -3740,9 +3740,13 @@ function Get-ClientTlsIssuerList {
         }
         return $true
     }
-    # called when the server asks for a client certificate; $acceptableIssuers is the CTL sent by the server
+    # .NET calls this once before the handshake (always with an empty list), and a second time when the server asks
+    # for a client certificate; then $acceptableIssuers is the CTL sent by the server. Only the second call counts.
+    # (Tested against the lab WAP: call 1 with 0 issuers, call 2 with 20. A resumed TLS session has no second call.)
     $selectClient = {
         param($origin, $targetHost, $localCerts, $remoteCert, $acceptableIssuers)
+        $state.SelectCalls++
+        if ($state.SelectCalls -lt 2) { return $null }
         $state.Requested = $true
         $state.Issuers = @($acceptableIssuers | Where-Object { $_ })
         if ($remoteCert -and -not $state.ServerCert) { $state.ServerCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($remoteCert) }
@@ -3863,140 +3867,6 @@ function Get-IssuerShortName {
     return $cn
 }
 
-function Format-ClientTlsComparison {
-    # Report part shared by the WAP and the farm check: TLS connection to the client certificate endpoint of several servers.
-    # Servers: list of @{ Label = name in the report; Column = short name for the issuer table; Result = Get-ClientTlsIssuerList;
-    #                     EmptyListNote = text shown when the server asks for a client certificate but sends an empty issuer list }
-    param([object[]]$Servers, [switch]$NumberedColumns)
-    # NumberedColumns: the issuer table uses 1, 2, 3 ... as column headers (many farm nodes), explained in a list above the table
-    if ($NumberedColumns) { for ($k = 0; $k -lt $Servers.Count; $k++) { $Servers[$k].Column = [string]($k + 1) } }
-    $w = 18   # label width
-    $out = @()
-
-    # side-by-side block: one row per property, one column per server
-    $cell = {
-        param($r, $what)
-        switch ($what) {
-            'Connected to'       { $r.Endpoint }
-            'Connection'         { if ($r.Connected) { 'Connected' } else { 'Failed' } }
-            'TLS handshake'      { if ($r.Handshake) { $r.Handshake } else { 'not started' } }
-            'Server certificate' { if ($r.CertThumbprint) { $r.CertThumbprint } else { 'not received' } }
-            'Valid until'        { if ($r.CertNotAfter) { $r.CertNotAfter } else { 'not received' } }
-            'Client cert asked'  { if (-not $r.Connected) { 'not known' } elseif ($r.ClientCertificateRequested) { 'yes' } else { 'no' } }
-            'Issuers sent'       { if ($r.ClientCertificateRequested) { [string]$r.Issuers.Count } else { 'none' } }
-        }
-    }
-    $rows = 'Connected to', 'Connection', 'TLS handshake', 'Server certificate', 'Valid until', 'Client cert asked', 'Issuers sent'
-    $widths = @($Servers | ForEach-Object { $s = $_; @($rows | ForEach-Object { (& $cell $s.Result $_).Length }) + $s.Label.Length } | Measure-Object -Maximum)
-    $colWidth = [math]::Max(15, $widths[0].Maximum + 2)
-    $out += ''
-    $out += (' ' * ($w + 3)) + (($Servers | ForEach-Object { $_.Label.PadRight($colWidth) }) -join '').TrimEnd()
-    # dashes under the label column and under each server column
-    $out += ('-' * $w) + '   ' + (($Servers | ForEach-Object { ('-' * ($colWidth - 2)).PadRight($colWidth) }) -join '').TrimEnd()
-    foreach ($row in $rows) {
-        $out += (('{0,-' + $w + '} : ') -f $row) + (($Servers | ForEach-Object { (& $cell $_.Result $row).PadRight($colWidth) }) -join '').TrimEnd()
-    }
-
-    # details that do not fit into the columns
-    $notes = @()
-    foreach ($s in $Servers) {
-        if ($s.Result.ConnectionError) { $notes += "$($s.Label): connection error: $($s.Result.ConnectionError)" }
-        if ($s.Result.HandshakeError)  { $notes += "$($s.Label): TLS handshake: $($s.Result.HandshakeError)" }
-        if ($s.Result.CertErrors)      { $notes += "$($s.Label): server certificate validation errors: $($s.Result.CertErrors)" }
-        if ($s.Result.ClientCertificateRequested -and $s.Result.Issuers.Count -eq 0) { $notes += "$($s.Label): empty issuer list. $($s.EmptyListNote)" }
-    }
-    if ($notes.Count) { $out += ''; $out += $notes }
-
-    # certificates sent by each server in the TLS handshake, in chain order (server certificate first);
-    # a server that sends the same certificates as one listed before gets one line
-    $out += ''
-    $listed = @()
-    foreach ($s in $Servers) {
-        $sent = @($s.Result.SentCerts | Where-Object { $_ })
-        $same = $null
-        if ($sent.Count) { $same = $listed | Where-Object { ($_.Result.SentCerts.Thumbprint -join ',') -eq ($sent.Thumbprint -join ',') } | Select-Object -First 1 }
-        if ($sent.Count -eq 0) { $out += "Certificates sent by $($s.Label): none received" }
-        elseif ($same) { $out += "Certificates sent by $($s.Label): the same $($sent.Count) certificates as $($same.Label)" }
-        else {
-            $out += "Certificates sent by $($s.Label): $($sent.Count)"
-            $nameWidth = [math]::Max(10, ($sent | ForEach-Object { (Get-IssuerShortName $_.Subject).Length } | Measure-Object -Maximum).Maximum + 2)
-            $i = 0
-            foreach ($c in $sent) { $i++; $out += ('  {0,-3}{1,-' + $nameWidth + '}issued by {2}') -f $i, (Get-IssuerShortName $c.Subject), (Get-IssuerShortName $c.Issuer) }
-            $listed += $s
-        }
-    }
-    $findings = @()
-    foreach ($s in $Servers) { $findings += Get-ServerChainFindings $s.Label $s.Result }
-
-    # compare the servers that sent an issuer list (at least two); the others are named in the result
-    $allOrBoth = if ($Servers.Count -eq 2) { 'both servers' } else { 'all servers' }
-    $missingList = @($Servers | Where-Object { -not $_.Result.ClientCertificateRequested })
-    $Servers = @($Servers | Where-Object { $_.Result.ClientCertificateRequested })
-    if ($Servers.Count -lt 2) {
-        $findings += "Comparison skipped. The issuer list was not received from $allOrBoth."
-        $out += ''
-        $out += Format-ReportLines 'Result' ($findings -join "`r`n") 6
-        return $out
-    }
-    if ($missingList.Count) {
-        $findings += "Warning: Not compared, no issuer list received: $(($missingList | ForEach-Object { $_.Label }) -join ', ')."
-        $allOrBoth = if ($Servers.Count -eq 2) { 'both compared servers' } else { 'all compared servers' }
-    }
-
-    # issuer table, one yes/no column per server: issuers not sent by every server first, then the shared ones;
-    # Select-Object -Unique compares case-sensitively, like -ccontains below (Sort-Object -Unique would not)
-    $all = @($Servers | ForEach-Object { $_.Result.Issuers } | Select-Object -Unique)
-    $entries = foreach ($dn in $all) {
-        $in = @($Servers | ForEach-Object { $_.Result.Issuers -ccontains $dn })
-        $pattern = ($in | ForEach-Object { if ($_) { 'y' } else { 'n' } }) -join ''
-        [pscustomobject]@{ Dn = $dn; Name = Get-IssuerShortName $dn; In = $in; Shared = $pattern -notmatch 'n'; Pattern = $pattern }
-    }
-    # two different DNs with the same short name: show the full DN for those
-    $entries | Group-Object Name | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Group | ForEach-Object { $_.Name = $_.Dn } }
-    # with two servers: issuers only on the first, then only on the second, then the shared ones
-    $entries = @($entries | Sort-Object Shared, @{ Expression = 'Pattern'; Descending = $true }, Name)
-    if ($entries.Count) {
-        $nameWidth = [math]::Max(6, ($entries | ForEach-Object { $_.Name.Length } | Measure-Object -Maximum).Maximum + 2)
-        $cols = @($Servers | ForEach-Object { [math]::Max(5, $_.Column.Length + 2) })
-        $out += ''
-        if ($NumberedColumns) {
-            $first = $true
-            foreach ($s in $Servers) { $out += $(if ($first) { 'Columns: ' } else { '         ' }) + "$($s.Column) = $($s.Label)"; $first = $false }
-            $out += ''
-        }
-        $line = 'Issuer'.PadRight($nameWidth)
-        for ($k = 0; $k -lt $Servers.Count; $k++) { $line += $Servers[$k].Column.PadRight($cols[$k]) }
-        $out += $line.TrimEnd()
-        $line = ('-' * ($nameWidth - 2)).PadRight($nameWidth)
-        for ($k = 0; $k -lt $Servers.Count; $k++) { $line += ('-' * ($cols[$k] - 2)).PadRight($cols[$k]) }
-        $out += $line.TrimEnd()
-        foreach ($e in $entries) {
-            $line = $e.Name.PadRight($nameWidth)
-            for ($k = 0; $k -lt $Servers.Count; $k++) { $line += $(if ($e.In[$k]) { 'yes' } else { 'no' }).PadRight($cols[$k]) }
-            $out += $line.TrimEnd()
-        }
-    }
-
-    # an empty issuer list is not expected; the causes are listed in the notes above
-    $empty = @($Servers | Where-Object { $_.Result.Issuers.Count -eq 0 })
-    if ($empty.Count -eq $Servers.Count) {
-        $result = "Warning: The issuer list of $allOrBoth is empty."
-    } elseif ($empty.Count) {
-        $result = ($empty | ForEach-Object { "Warning: $($_.Label) sends an empty issuer list." }) -join "`r`n"
-    } elseif (@($entries | Where-Object { -not $_.Shared }).Count -eq 0) {
-        $result = "Success: The issuer lists of $allOrBoth are the same ($($all.Count) issuer(s))."
-    } else {
-        $result = "Warning: The servers send different issuer lists."
-        for ($k = 0; $k -lt $Servers.Count; $k++) {
-            $missing = @($entries | Where-Object { -not $_.In[$k] }).Count
-            if ($missing) { $result += "`r`n$($Servers[$k].Label): $missing issuer(s) missing that other servers send." }
-        }
-    }
-    $out += ''
-    $out += Format-ReportLines 'Result' ((@($result) + $findings) -join "`r`n") 6
-    return $out
-}
-
 function Get-SendTrustedIssuerListText {
     # value of SendTrustedIssuerList on this computer, for the empty issuer list notes
     $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL')
@@ -4010,86 +3880,438 @@ function Get-ClientTlsEndpointName {
     param([string]$FarmName, [int]$Port)
     if ($Port -eq 443) { "certauth.$FarmName" } else { $FarmName }
 }
+#endregion
 
-function Test-WapAdfsClientTlsCtl {
-    # Compares the issuer list (CTL) for client certificate authentication of the AD FS backend and of this WAP.
-    # Only relevant on a WAP server. Endpoint from the proxy configuration (WMI root/ADFS, ProxyService).
-    param([int]$TimeoutSeconds = 10)
-    $w = 18   # label width
-    $out = @('Client certificate issuer list (CTL)')
+#region Report helper: structure and writers (HTML, JSON, txt)
+# A report has sections; a section has fields (label/value), tables (rows with optional row or cell status),
+# notes, findings (severity + text) and expandable details. Checks only fill the structure; Save-DiagReport writes it.
+# Severity / status values: Error, Warning, Skipped, Success, Information.
 
+function New-DiagReport {
+    param([string]$Title, [string]$Role)
+    [pscustomobject][ordered]@{
+        Title        = $Title
+        ComputerName = $env:COMPUTERNAME
+        Role         = $Role
+        Created      = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        Sections     = [System.Collections.Generic.List[object]]::new()
+    }
+}
+
+function New-DiagSection {
+    param([string]$Id, [string]$Title)
+    [pscustomobject][ordered]@{
+        Id       = $Id
+        Title    = $Title
+        Status   = $null     # set by Save-DiagReport from the findings
+        Fields   = [System.Collections.Generic.List[object]]::new()
+        Tables   = [System.Collections.Generic.List[object]]::new()
+        Notes    = [System.Collections.Generic.List[string]]::new()
+        Findings = [System.Collections.Generic.List[object]]::new()
+        Details  = [System.Collections.Generic.List[object]]::new()
+    }
+}
+
+function Add-DiagField {
+    param($Section, [string]$Label, [string]$Value)
+    $Section.Fields.Add([pscustomobject][ordered]@{ Label = $Label; Value = $Value })
+}
+
+function Add-DiagFinding {
+    param($Section, [ValidateSet('Error', 'Warning', 'Skipped', 'Success', 'Information')][string]$Severity, [string]$Text)
+    $Section.Findings.Add([pscustomobject][ordered]@{ Severity = $Severity; Text = $Text })
+}
+
+function Add-DiagFindingText {
+    # for texts that start with "Warning: ", "Error: " ... (e.g. from Get-ServerChainFindings)
+    param($Section, [string]$Text)
+    if ($Text -match '^(?s)(Error|Warning|Success|Information): (.*)$') { Add-DiagFinding $Section $Matches[1] $Matches[2] }
+    else { Add-DiagFinding $Section 'Information' $Text }
+}
+
+function New-DiagTable {
+    param([string]$Title, [string[]]$Columns, [string]$Note)
+    [pscustomobject][ordered]@{
+        Title   = $Title
+        Columns = $Columns
+        Rows    = [System.Collections.Generic.List[object]]::new()
+        Note    = $Note
+    }
+}
+
+function Add-DiagRow {
+    # Status colours the whole row; CellStatus (same order as the cells) colours single cells and wins over Status
+    param($Table, [object[]]$Cells, [string]$Status, [string[]]$CellStatus)
+    $Table.Rows.Add([pscustomobject][ordered]@{
+        Cells      = @($Cells | ForEach-Object { [string]$_ })
+        Status     = $(if ($Status) { $Status } else { $null })
+        CellStatus = $(if ($CellStatus) { $CellStatus } else { $null })
+    })
+}
+
+function Add-DiagDetails {
+    # expandable part of a section (HTML <details>); holds one table
+    param($Section, [string]$Title, $Table)
+    $Section.Details.Add([pscustomobject][ordered]@{ Title = $Title; Table = $Table })
+}
+
+function Get-DiagSectionStatus {
+    # worst severity of the findings; Information does not count; no findings -> Information
+    param($Section)
+    $rank = @{ Error = 4; Warning = 3; Skipped = 2; Success = 1 }
+    $worst = $Section.Findings | Where-Object { $rank.ContainsKey($_.Severity) } | Sort-Object { $rank[$_.Severity] } -Descending | Select-Object -First 1
+    if ($worst) { $worst.Severity } else { 'Information' }
+}
+
+function ConvertTo-DiagHtml {
+    param($Report)
+    $enc = { param($s) ([System.Net.WebUtility]::HtmlEncode([string]$s)) -replace "`r?`n", '<br>' }
+    $css = @'
+body{font-family:"Segoe UI",Arial,sans-serif;font-size:14px;margin:20px;color:#222}
+h1{font-size:22px;margin-bottom:4px} h2{font-size:18px;margin-top:36px;border-bottom:2px solid #ccc;padding-bottom:4px}
+h3{font-size:15px;margin:18px 0 4px 0}
+table{border-collapse:collapse} th,td{border:1px solid #ccc;padding:3px 8px;text-align:left;vertical-align:top;white-space:nowrap}
+th{background:#eee}
+table.fields th{background:#f6f6f6;font-weight:600}
+.wrap{overflow:auto;max-height:75vh;max-width:100%;margin:4px 0}
+.wrap thead th{position:sticky;top:0;z-index:2}
+.wrap td:first-child{position:sticky;left:0;background:#fff;z-index:1}
+.wrap thead th:first-child{left:0;z-index:3}
+td.s-Error,.wrap td.s-Error,li.s-Error,span.s-Error{background:#f8d7da}
+td.s-Warning,.wrap td.s-Warning,li.s-Warning,span.s-Warning{background:#fff3cd}
+td.s-Success,.wrap td.s-Success,li.s-Success,span.s-Success{background:#d4edda}
+td.s-Information,.wrap td.s-Information,li.s-Information,span.s-Information{background:#e8f0fe}
+td.s-Skipped,.wrap td.s-Skipped,li.s-Skipped,span.s-Skipped{background:#eeeeee}
+.badge{font-size:13px;padding:2px 8px;margin-left:8px;border:1px solid #bbb;border-radius:3px}
+ul.findings,ul.notes{padding-left:0;list-style:none} ul.findings li,ul.notes li{padding:4px 8px;margin:3px 0;border:1px solid #ddd}
+p.note{color:#555;margin:2px 0 10px 0}
+details{margin:10px 0} summary{cursor:pointer;font-weight:600}
+'@
+    $tableHtml = {
+        param($t)
+        $h = ''
+        if ($t.Title) { $h += "<h3>$(& $enc $t.Title)</h3>" }
+        $h += '<div class="wrap"><table><thead><tr>'
+        foreach ($c in $t.Columns) { $h += "<th>$(& $enc $c)</th>" }
+        $h += '</tr></thead><tbody>'
+        foreach ($r in $t.Rows) {
+            $h += '<tr>'
+            for ($i = 0; $i -lt $r.Cells.Count; $i++) {
+                $st = $null
+                if ($r.CellStatus -and $i -lt $r.CellStatus.Count -and $r.CellStatus[$i]) { $st = $r.CellStatus[$i] } elseif ($r.Status) { $st = $r.Status }
+                $cls = if ($st) { " class=""s-$st""" } else { '' }
+                $h += "<td$cls>$(& $enc $r.Cells[$i])</td>"
+            }
+            $h += '</tr>'
+        }
+        $h += '</tbody></table></div>'
+        if ($t.Note) { $h += "<p class=""note"">$(& $enc $t.Note)</p>" }
+        $h
+    }
+
+    $sb = [System.Text.StringBuilder]::new()
+    [void]$sb.Append("<!DOCTYPE html><html><head><meta charset=""utf-8""><title>$(& $enc $Report.Title)</title><style>$css</style></head><body>")
+    [void]$sb.Append("<h1>$(& $enc $Report.Title)</h1>")
+    [void]$sb.Append('<table class="fields">')
+    foreach ($f in @(@('Computer', $Report.ComputerName), @('Role', $Report.Role), @('Created', $Report.Created))) {
+        [void]$sb.Append("<tr><th>$(& $enc $f[0])</th><td>$(& $enc $f[1])</td></tr>")
+    }
+    [void]$sb.Append('</table>')
+    # overview: one line per check
+    [void]$sb.Append('<h2>Overview</h2><table><thead><tr><th>Check</th><th>Result</th></tr></thead><tbody>')
+    foreach ($s in $Report.Sections) {
+        [void]$sb.Append("<tr><td><a href=""#$(& $enc $s.Id)"">$(& $enc $s.Title)</a></td><td class=""s-$($s.Status)"">$(& $enc $s.Status)</td></tr>")
+    }
+    [void]$sb.Append('</tbody></table>')
+    foreach ($s in $Report.Sections) {
+        [void]$sb.Append("<h2 id=""$(& $enc $s.Id)"">$(& $enc $s.Title)<span class=""badge s-$($s.Status)"">$(& $enc $s.Status)</span></h2>")
+        if ($s.Fields.Count) {
+            [void]$sb.Append('<table class="fields">')
+            foreach ($f in $s.Fields) { [void]$sb.Append("<tr><th>$(& $enc $f.Label)</th><td>$(& $enc $f.Value)</td></tr>") }
+            [void]$sb.Append('</table>')
+        }
+        if ($s.Findings.Count) {
+            [void]$sb.Append('<h3>Result</h3><ul class="findings">')
+            foreach ($f in $s.Findings) { [void]$sb.Append("<li class=""s-$($f.Severity)""><b>$(& $enc $f.Severity):</b> $(& $enc $f.Text)</li>") }
+            [void]$sb.Append('</ul>')
+        }
+        foreach ($t in $s.Tables) { [void]$sb.Append((& $tableHtml $t)) }
+        if ($s.Notes.Count) {
+            [void]$sb.Append('<h3>Notes</h3><ul class="notes">')
+            foreach ($n in $s.Notes) { [void]$sb.Append("<li>$(& $enc $n)</li>") }
+            [void]$sb.Append('</ul>')
+        }
+        foreach ($d in $s.Details) {
+            [void]$sb.Append("<details><summary>$(& $enc $d.Title)</summary>")
+            [void]$sb.Append((& $tableHtml $d.Table))
+            [void]$sb.Append('</details>')
+        }
+    }
+    [void]$sb.Append('</body></html>')
+    $sb.ToString()
+}
+
+function ConvertTo-DiagText {
+    # fallback: header, and per section the fields, notes and findings (no tables)
+    param($Report, [string]$BaseName)
+    $lines = @($Report.Title, '')
+    $lines += Format-ReportLines 'Computer' $Report.ComputerName 8
+    $lines += Format-ReportLines 'Role'     $Report.Role 8
+    $lines += Format-ReportLines 'Created'  $Report.Created 8
+    $lines += ''
+    $lines += "Full report: open $BaseName.html in a browser."
+    $lines += "All data:    Get-Content -Raw .\$BaseName.json | ConvertFrom-Json"
+    foreach ($s in $Report.Sections) {
+        $lines += ''
+        $lines += "== $($s.Title) =="
+        $w = [math]::Max(6, (@($s.Fields | ForEach-Object { $_.Label.Length }) + 6 | Measure-Object -Maximum).Maximum)
+        foreach ($f in $s.Fields) { $lines += Format-ReportLines $f.Label $f.Value $w }
+        foreach ($n in $s.Notes) { $lines += $n }
+        $result = ($s.Findings | ForEach-Object { "$($_.Severity): $($_.Text)" }) -join "`r`n"
+        if (-not $result) { $result = 'Information: no result.' }
+        $lines += Format-ReportLines 'Result' $result $w
+    }
+    $lines
+}
+
+function Save-DiagReport {
+    # writes <Path>\<FolderName>\<COMPUTERNAME>-<FolderName>.html / .json / .txt (UTF-8 with BOM); returns the folder
+    param($Report, [string]$Path, [string]$FolderName = 'TLS-Diagnostics')
+    foreach ($s in $Report.Sections) { $s.Status = Get-DiagSectionStatus $s }
+    $folder = Join-Path $Path $FolderName
+    if (-not (Test-Path $folder)) { New-Item -ItemType Directory -Path $folder | Out-Null }
+    $base = "$($Report.ComputerName)-$FolderName"
+    $utf8 = New-Object System.Text.UTF8Encoding($true)
+    [IO.File]::WriteAllText((Join-Path $folder "$base.html"), (ConvertTo-DiagHtml $Report), $utf8)
+    [IO.File]::WriteAllText((Join-Path $folder "$base.json"), ($Report | ConvertTo-Json -Depth 10), $utf8)
+    [IO.File]::WriteAllLines((Join-Path $folder "$base.txt"), [string[]](ConvertTo-DiagText $Report $base), $utf8)
+    $folder
+}
+#endregion
+
+#region TLS checks: client certificate issuer list (CTL)
+
+function Add-ClientTlsComparison {
+    # Fills a section with the TLS connections to the client certificate endpoint of several servers.
+    # Servers: list of @{ Label; Result = Get-ClientTlsIssuerList; EmptyListNote; Optional = $true for servers that
+    #          may be unreachable on purpose (other WAP servers): no connection is information, not a warning }
+    param($Section, [object[]]$Servers)
+
+    # connections, one row per server
+    $conn = New-DiagTable -Title 'Connections' -Columns 'Server', 'Connected to', 'Connection', 'TLS handshake', 'Server certificate', 'Valid until', 'Client certificate asked', 'Issuers sent'
+    foreach ($s in $Servers) {
+        $r = $s.Result
+        $status = if (-not $r.Connected) { if ($s.Optional) { 'Information' } else { 'Error' } } else { $null }
+        Add-DiagRow $conn @(
+            $s.Label, $r.Endpoint
+            $(if ($r.Connected) { 'Connected' } else { 'Failed' })
+            $(if ($r.Handshake) { $r.Handshake } else { 'not started' })
+            $(if ($r.CertThumbprint) { $r.CertThumbprint } else { 'not received' })
+            $(if ($r.CertNotAfter) { $r.CertNotAfter } else { 'not received' })
+            $(if (-not $r.Connected) { 'not known' } elseif ($r.ClientCertificateRequested) { 'yes' } else { 'no' })
+            $(if ($r.ClientCertificateRequested) { [string]$r.Issuers.Count } else { 'none' })
+        ) -Status $status
+    }
+    $Section.Tables.Add($conn)
+
+    # details that do not fit into the table
+    foreach ($s in $Servers) {
+        if ($s.Result.ConnectionError) { $Section.Notes.Add("$($s.Label): connection error: $($s.Result.ConnectionError)") }
+        if ($s.Result.HandshakeError)  { $Section.Notes.Add("$($s.Label): TLS handshake: $($s.Result.HandshakeError)") }
+        if ($s.Result.CertErrors)      { $Section.Notes.Add("$($s.Label): server certificate validation errors: $($s.Result.CertErrors)") }
+        if ($s.Result.ClientCertificateRequested -and $s.Result.Issuers.Count -eq 0) { $Section.Notes.Add("$($s.Label): empty issuer list. $($s.EmptyListNote)") }
+        # a resumed TLS session and a binding without client certificate negotiation look the same from the client
+        if ($s.Result.Connected -and $s.Result.Handshake -and -not $s.Result.ClientCertificateRequested) {
+            $Section.Notes.Add("$($s.Label): the server did not ask for a client certificate. Either the TLS session of an earlier connection from this PowerShell process to the same server was resumed (run the check again in a new PowerShell window), or client certificate negotiation is not enabled on the binding (netsh http show sslcert).")
+        }
+    }
+
+    # certificates sent in the TLS handshake, in chain order; a server that sends the same certificates as one listed before gets one row
+    $certs = New-DiagTable -Title 'Certificates sent in the TLS handshake' -Columns 'Server', 'No.', 'Certificate', 'Issued by'
+    $listed = @()
+    foreach ($s in $Servers) {
+        $sent = @($s.Result.SentCerts | Where-Object { $_ })
+        $same = $null
+        if ($sent.Count) { $same = $listed | Where-Object { ($_.Result.SentCerts.Thumbprint -join ',') -eq ($sent.Thumbprint -join ',') } | Select-Object -First 1 }
+        if ($sent.Count -eq 0) { Add-DiagRow $certs @($s.Label, '', 'none received', '') }
+        elseif ($same) { Add-DiagRow $certs @($s.Label, '', "the same $($sent.Count) certificates as $($same.Label)", '') }
+        else {
+            $i = 0
+            foreach ($c in $sent) { $i++; Add-DiagRow $certs @($(if ($i -eq 1) { $s.Label } else { '' }), $i, (Get-IssuerShortName $c.Subject), (Get-IssuerShortName $c.Issuer)) }
+            $listed += $s
+        }
+    }
+    $Section.Tables.Add($certs)
+
+    $chainFindings = @()
+    foreach ($s in $Servers) { $chainFindings += Get-ServerChainFindings $s.Label $s.Result }
+
+    # which servers are compared: optional servers without connection are left out as information
+    $reached  = @($Servers | Where-Object { -not ($_.Optional -and -not $_.Result.Connected) })
+    $notTried = @($Servers | Where-Object { $_.Optional -and -not $_.Result.Connected })
+    $noList   = @($reached | Where-Object { -not $_.Result.ClientCertificateRequested })
+    $compared = @($reached | Where-Object { $_.Result.ClientCertificateRequested })
+    $notTriedFindings = foreach ($s in $notTried) {
+        $why = if ($s.Result.ConnectionError) { $s.Result.ConnectionError } else { 'no connection.' }
+        "Not checked from this server: $($s.Label). $why"
+    }
+
+    if ($compared.Count -lt 2) {
+        $who = if ($reached.Count -eq 2) { 'both servers' } else { 'at least two servers' }
+        Add-DiagFinding $Section 'Skipped' "The issuer list was not received from $who, so the lists were not compared."
+        foreach ($f in $chainFindings) { Add-DiagFindingText $Section $f }
+        foreach ($f in $notTriedFindings) { Add-DiagFinding $Section 'Information' $f }
+        return
+    }
+    $scope = if ($noList.Count -or $notTried.Count) { if ($compared.Count -eq 2) { 'both compared servers' } else { 'all compared servers' } }
+             else { if ($compared.Count -eq 2) { 'both servers' } else { 'all servers' } }
+
+    # issuer table, one yes/no column per compared server: issuers not sent by every server first, then the shared ones
+    # (Select-Object -Unique compares case-sensitively, like -ccontains below)
+    $all = @($compared | ForEach-Object { $_.Result.Issuers } | Select-Object -Unique)
+    $entries = foreach ($dn in $all) {
+        $in = @($compared | ForEach-Object { $_.Result.Issuers -ccontains $dn })
+        $pattern = ($in | ForEach-Object { if ($_) { 'y' } else { 'n' } }) -join ''
+        [pscustomobject]@{ Dn = $dn; Name = Get-IssuerShortName $dn; In = $in; Shared = $pattern -notmatch 'n'; Pattern = $pattern }
+    }
+    $entries | Group-Object Name | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Group | ForEach-Object { $_.Name = $_.Dn } }
+    $entries = @($entries | Sort-Object Shared, @{ Expression = 'Pattern'; Descending = $true }, Name)
+    if ($entries.Count) {
+        $ctl = New-DiagTable -Title 'Issuer list (CTL)' -Columns (@('Issuer') + @($compared | ForEach-Object { $_.Label }))
+        foreach ($e in $entries) {
+            $cells = @($e.Name) + @($e.In | ForEach-Object { if ($_) { 'yes' } else { 'no' } })
+            $cellStatus = @($null) + @($e.In | ForEach-Object { if ($_) { $null } else { 'Warning' } })
+            Add-DiagRow $ctl $cells -CellStatus $cellStatus
+        }
+        $Section.Tables.Add($ctl)
+        $full = New-DiagTable -Columns 'Issuer', 'Distinguished name'
+        foreach ($e in ($entries | Sort-Object Name)) { Add-DiagRow $full @((Get-IssuerShortName $e.Dn), $e.Dn) }
+        Add-DiagDetails $Section 'Issuer names in full' $full
+    }
+
+    # result; an empty issuer list is not expected, the causes are in the notes
+    $empty = @($compared | Where-Object { $_.Result.Issuers.Count -eq 0 })
+    if ($empty.Count -eq $compared.Count) {
+        Add-DiagFinding $Section 'Warning' "The issuer list of $scope is empty."
+    } elseif ($empty.Count) {
+        foreach ($e in $empty) { Add-DiagFinding $Section 'Warning' "$($e.Label) sends an empty issuer list." }
+    } elseif (@($entries | Where-Object { -not $_.Shared }).Count -eq 0) {
+        Add-DiagFinding $Section 'Success' "The issuer lists of $scope are the same ($($all.Count) issuer(s))."
+    } else {
+        Add-DiagFinding $Section 'Warning' "The issuer lists (CTL) differ. See the table 'Issuer list (CTL)'."
+    }
+    if ($noList.Count) { Add-DiagFinding $Section 'Warning' "Not compared, no issuer list received: $(($noList | ForEach-Object { $_.Label }) -join ', ')." }
+    foreach ($f in $chainFindings) { Add-DiagFindingText $Section $f }
+    foreach ($f in $notTriedFindings) { Add-DiagFinding $Section 'Information' $f }
+}
+
+function Get-WapClientTlsSection {
+    # WAP: client certificate endpoint of the AD FS backend, of this WAP, and of the other WAP servers of the configuration
+    param([int]$TimeoutSeconds = 10, [int]$OtherWapTimeoutSeconds = 3)
+    $section = New-DiagSection 'ctl-wap' 'Client certificate issuer list (CTL) - WAP and AD FS backend'
     try {
         $proxy = Get-CimInstance -Namespace root/ADFS -ClassName ProxyService -ErrorAction Stop
     } catch {
-        $out += Format-ReportLines 'Result' "Error: Could not read the proxy configuration from WMI (root/ADFS, ProxyService): $($_.Exception.Message)" $w
-        return $out
+        Add-DiagFinding $section 'Error' "Could not read the proxy configuration from WMI (root/ADFS, ProxyService): $($_.Exception.Message)"
+        return $section
     }
     if ([string]::IsNullOrEmpty($proxy.HostName) -or -not $proxy.TlsClientPort) {
-        $out += Format-ReportLines 'Result' "Error: WMI (root/ADFS, ProxyService) returned no farm name or no TlsClientPort. The proxy trust may not be established." $w
-        return $out
+        Add-DiagFinding $section 'Error' 'WMI (root/ADFS, ProxyService) returned no farm name or no TlsClientPort. The proxy trust may not be established.'
+        return $section
     }
     $port    = [int]$proxy.TlsClientPort
     $tlsHost = Get-ClientTlsEndpointName $proxy.HostName $port
-    $out += Format-ReportLines 'Farm name' $proxy.HostName $w
-    $out += Format-ReportLines 'Endpoint'  "${tlsHost}:$port (TlsClientPort $port)" $w
+    Add-DiagField $section 'Farm name' $proxy.HostName
+    Add-DiagField $section 'Endpoint'  "${tlsHost}:$port (TlsClientPort $port)"
+
+    # other WAP servers: names as listed in the WAP configuration, this server left out
+    $others = @()
+    try {
+        $others = @((Get-WebApplicationProxyConfiguration -ErrorAction Stop).ConnectedServersName |
+            Where-Object { $_ -and $_.Split('.')[0] -ne $env:COMPUTERNAME } | Sort-Object -Unique)
+        Add-DiagField $section 'Other WAP servers' $(if ($others.Count) { $others -join ', ' } else { 'none listed' })
+    } catch {
+        Add-DiagField $section 'Other WAP servers' 'not read'
+        $section.Notes.Add("Other WAP servers: Get-WebApplicationProxyConfiguration failed: $($_.Exception.Message)")
+    }
 
     $schannelKey = 'HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL'
     $servers = @(
-        @{ Label = 'AD FS backend'; Column = 'Backend'
+        @{ Label = 'AD FS backend'
            Result = Get-ClientTlsIssuerList -ConnectHost $tlsHost -Port $port -TlsHostName $tlsHost -TimeoutSeconds $TimeoutSeconds
-           # TLS inspection only applies to the backend connection; the WAP is reached over 127.0.0.1
+           # TLS inspection only applies to the backend connection; this WAP is reached over 127.0.0.1
            EmptyListNote = "Possible causes: TLS inspection between this WAP and the AD FS backend, or SendTrustedIssuerList = 0 on the AD FS backend ($schannelKey)." }
-        @{ Label = "This WAP ($env:COMPUTERNAME)"; Column = "WAP ($env:COMPUTERNAME)"
+        @{ Label = "This WAP ($env:COMPUTERNAME)"
            Result = Get-ClientTlsIssuerList -ConnectHost '127.0.0.1' -Port $port -TlsHostName $tlsHost -TimeoutSeconds $TimeoutSeconds
            EmptyListNote = "Possible cause: SendTrustedIssuerList = 0 ($schannelKey). Value on this WAP: $(Get-SendTrustedIssuerListText)." }
     )
-    $out += Format-ClientTlsComparison -Servers $servers
-    return $out
+    foreach ($name in $others) {
+        # DNS, hosts files and firewalls between WAP servers are often not set up for this, so no connection is information only
+        $servers += @{ Label = $name; Optional = $true
+                       Result = Get-ClientTlsIssuerList -ConnectHost $name -Port $port -TlsHostName $tlsHost -TimeoutSeconds $OtherWapTimeoutSeconds
+                       EmptyListNote = "Possible cause: SendTrustedIssuerList = 0 on that WAP ($schannelKey)." }
+    }
+    Add-ClientTlsComparison $section $servers
+    $section
 }
 
-function Test-AdfsFarmClientTlsCtl {
-    # Compares the issuer list (CTL) for client certificate authentication of all AD FS farm nodes.
-    # Runs on the primary node of AD FS 2016 or later (Get-AdfsFarmInformation); needs the running AD FS service.
-    # Endpoint from Get-AdfsProperties (TlsClientPort), not from the http.sys bindings: certauth.<farm>:443 and
-    # <farm>:49443 can both be registered. Each node is reached by its FQDN, with the endpoint name in the TLS handshake (SNI).
+function Get-FarmClientTlsSection {
+    # AD FS primary node, 2016 and later: client certificate endpoint of all farm nodes. Endpoint from Get-AdfsProperties
+    # (TlsClientPort), not from the http.sys bindings: certauth.<farm>:443 and <farm>:49443 can both be registered.
     param([int]$TimeoutSeconds = 10)
-    $w = 18   # label width
-    $out = @('Client certificate issuer list (CTL) of the farm nodes')
-
+    $section = New-DiagSection 'ctl-farm' 'Client certificate issuer list (CTL) - AD FS farm nodes'
     try {
         $props = Get-AdfsProperties -ErrorAction Stop
         $nodes = @((Get-AdfsFarmInformation -ErrorAction Stop).FarmNodes | ForEach-Object { $_.FQDN } | Where-Object { $_ } | Sort-Object -Unique)
     } catch {
-        $out += Format-ReportLines 'Result' "Error: Could not read the farm configuration (Get-AdfsProperties, Get-AdfsFarmInformation): $($_.Exception.Message)" $w
-        return $out
+        Add-DiagFinding $section 'Error' "Could not read the farm configuration (Get-AdfsProperties, Get-AdfsFarmInformation): $($_.Exception.Message)"
+        return $section
     }
     if ([string]::IsNullOrEmpty($props.HostName) -or -not $props.TlsClientPort) {
-        $out += Format-ReportLines 'Result' "Error: Get-AdfsProperties returned no farm name (HostName) or no TlsClientPort." $w
-        return $out
+        Add-DiagFinding $section 'Error' 'Get-AdfsProperties returned no farm name (HostName) or no TlsClientPort.'
+        return $section
     }
     $port    = [int]$props.TlsClientPort
     $tlsHost = Get-ClientTlsEndpointName $props.HostName $port
-    $out += Format-ReportLines 'Farm name'  $props.HostName $w
-    $out += Format-ReportLines 'Endpoint'   "${tlsHost}:$port (TlsClientPort $port)" $w
-    $out += Format-ReportLines 'Farm nodes' ($nodes -join ', ') $w
+    Add-DiagField $section 'Farm name'  $props.HostName
+    Add-DiagField $section 'Endpoint'   "${tlsHost}:$port (TlsClientPort $port)"
+    Add-DiagField $section 'Farm nodes' ($nodes -join ', ')
     if ($nodes.Count -lt 2) {
-        $out += Format-ReportLines 'Result' "Test skipped. The farm has only one node, there is nothing to compare." $w
-        return $out
+        Add-DiagFinding $section 'Skipped' 'The farm has only one node, there is nothing to compare.'
+        return $section
     }
-
     $schannelKey = 'HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL'
     $servers = foreach ($fqdn in $nodes) {
         $isThis = $fqdn.Split('.')[0] -eq $env:COMPUTERNAME
         $note = "Possible cause: SendTrustedIssuerList = 0 on that node ($schannelKey)."
         if ($isThis) { $note += " Value on this server: $(Get-SendTrustedIssuerListText)." }
-        @{ Label  = if ($isThis) { "$fqdn (this server)" } else { $fqdn }
-           Column = $fqdn.Split('.')[0]
+        @{ Label  = $(if ($isThis) { "$fqdn (this server)" } else { $fqdn })
            Result = Get-ClientTlsIssuerList -ConnectHost $fqdn -Port $port -TlsHostName $tlsHost -TimeoutSeconds $TimeoutSeconds
            EmptyListNote = $note }
     }
-    $out += Format-ClientTlsComparison -Servers @($servers) -NumberedColumns
-    return $out
+    Add-ClientTlsComparison $section @($servers)
+    $section
 }
+
+function Invoke-TlsDiagnosticsReport {
+    # builds and saves the TLS/SSL diagnostics report; returns the folder.
+    # IsProxy: WAP sections; IsPrimary (AD FS): farm section (2016 and later)
+    param([string]$Path, [bool]$IsProxy, [bool]$IsPrimary, [version]$OsVersion = [Environment]::OSVersion.Version)
+    $role = if ($IsProxy) { 'Web Application Proxy' } elseif ($IsPrimary) { 'AD FS (primary node)' } else { 'AD FS (secondary node or role not known)' }
+    $report = New-DiagReport -Title "TLS/SSL Diagnostics - $env:COMPUTERNAME" -Role $role
+    if ($IsProxy) {
+        $report.Sections.Add((Get-WapClientTlsSection))
+    } else {
+        if ($IsPrimary -and $OsVersion -ge [version]'10.0.14393') { $report.Sections.Add((Get-FarmClientTlsSection)) }
+        else {
+            $s = New-DiagSection 'ctl-farm' 'Client certificate issuer list (CTL) - AD FS farm nodes'
+            Add-DiagFinding $s 'Skipped' 'This check runs on the primary node of AD FS 2016 or later, with the AD FS service running.'
+            $report.Sections.Add($s)
+        }
+    }
+    Save-DiagReport -Report $report -Path $Path
+}
+#endregion
 #endregion
 
 Function Get-ServiceState {
@@ -4175,11 +4397,13 @@ Function Get-ADFSConfig {
         if ($WinVer -ne [Version]"6.2.9200" ) {
             # appended to the configuration file written by the loop
             Test-HTTP2Disablement | Out-File "Get-WebApplicationProxyConfiguration.txt" -Append
-            # time skew and client certificate issuer list (CTL) compared with the AD FS backend; an unexpected error goes into the file
+            # TLS/SSL diagnostics report (TLS-Diagnostics folder) before the time skew check: the time skew request opens a
+            # TLS session to the AD FS backend, and a resumed session would hide the client certificate request of the CTL check
+            try { [void](Invoke-TlsDiagnosticsReport -Path $TraceDir -IsProxy $true) }
+            catch { Write-Host "The TLS/SSL diagnostics report could not be created: $($_.Exception.Message)" -ForegroundColor Yellow }
+            # time skew compared with the AD FS backend; an unexpected error goes into the file
             try { Test-WapAdfsTimeSkew | Out-File "Get-WebApplicationProxyAdfsTimeSkew.txt" }
             catch { "Error: Test-WapAdfsTimeSkew failed.`r`n$($_.Exception.Message)" | Out-File "Get-WebApplicationProxyAdfsTimeSkew.txt" }
-            try { Test-WapAdfsClientTlsCtl | Out-File "Get-WebApplicationProxyClientTlsCtl.txt" }
-            catch { "Error: Test-WapAdfsClientTlsCtl failed.`r`n$($_.Exception.Message)" | Out-File "Get-WebApplicationProxyClientTlsCtl.txt" }
             copy-item -path "$env:windir\ADFS\Config\Microsoft.IdentityServer.ProxyService.exe.config" -Destination $TraceDir
         }
     }
@@ -4277,9 +4501,10 @@ Function Get-ADFSConfig {
             Test-WiaSupportedUserAgents | format-list * | Out-file "Get-AdfsProperties.txt" -Append
         }
         if ($isPrimary -and $WinVer -ge [Version]"10.0.14393") {
-            # client certificate issuer list (CTL) of all farm nodes compared; farm nodes from Get-AdfsFarmInformation (AD FS 2016 and later)
-            try { Test-AdfsFarmClientTlsCtl | Out-File "Get-AdfsFarmClientTlsCtl.txt" }
-            catch { "Error: Test-AdfsFarmClientTlsCtl failed.`r`n$($_.Exception.Message)" | Out-File "Get-AdfsFarmClientTlsCtl.txt" }
+            # TLS/SSL diagnostics report (TLS-Diagnostics folder): issuer list (CTL) of all farm nodes compared;
+            # farm nodes from Get-AdfsFarmInformation (AD FS 2016 and later)
+            try { [void](Invoke-TlsDiagnosticsReport -Path $TraceDir -IsPrimary $true -OsVersion $WinVer) }
+            catch { Write-Host "The TLS/SSL diagnostics report could not be created: $($_.Exception.Message)" -ForegroundColor Yellow }
         }
         if ($null -ne $syncProperties) { $syncProperties | format-list * | Out-file "Get-AdfsSyncProperties.txt" }
         Get-ServiceAccountDetails | format-list * | Out-file "Get-ServiceAccountDetails.txt"

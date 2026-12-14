@@ -165,7 +165,6 @@ When the scripts finished, you can upload the compressed file to the workspace p
 | Get-AdfsDirectoryProperties.txt | a list of discovered UPN Suffixes/Netbios Names allowed to authenticate (with 2019+) |
 | Get-AdfsEndpoint.txt | a list of ADFS endpoints enabled/disabled |
 | Get-AdfsFarmInformation.txt | a list of all ADFS Farmnodes (Windows Server 2016 and later) |
-| Get-AdfsFarmClientTlsCtl.txt | primary node, Windows Server 2016 and later: TLS connection to the client certificate endpoint (TlsClientPort) of every farm node. Lists the certificates each node sends and compares the issuer lists (CTL) of the nodes |
 | Get-AdfsGlobalAuthenticationPolicy.txt | Authentication Handler configuration in ADFS |
 | Get-AdfsGlobalWebContent.txt | contains informations about the common ADFS Web customization settings |
 | Get-AdfsLocalClaimsProviderTrust.txt | a list of local claims provider (AD builtin and LDAP claims provider) |
@@ -195,7 +194,7 @@ When the scripts finished, you can upload the compressed file to the workspace p
 | Get-WebApplicationProxyHealth.txt | Health status of the Web Application Proxy server |
 | Get-WebApplicationProxySslCertificate.txt | binding information for the SSL certificate for federation server proxy |
 | Get-WebApplicationProxyAdfsTimeSkew.txt | the script attempts to call the backend ADFS for testing on potential timeskews |
-| Get-WebApplicationProxyClientTlsCtl.txt | TLS connection to the client certificate endpoint (TlsClientPort) of the AD FS backend and of this WAP. Lists the certificates each server sends and compares the issuer lists (CTL) |
 | HOSTNAME-Microsoft.IdentityServer.ProxyService.exe.config | Proxy Service Configuration file |
 | transcript_output.txt | diagnostics/telemetry about the execution of the script |
 | Wid \ error<int>.log | WID error logs (only collected if WID Deployments and if the cummulative size of the files is <=10mb) |
+| TLS-Diagnostics \ HOSTNAME-TLS-Diagnostics.html / .json / .txt | TLS/SSL diagnostics report. TLS connection to the client certificate endpoint (TlsClientPort): on WAP to the AD FS backend, this WAP and the other WAP servers; on the AD FS primary node (2016 and later) to all farm nodes. Lists the certificates each server sends and compares the issuer lists (CTL). .html: open in a browser; .json: all data (`Get-Content -Raw <file> \| ConvertFrom-Json`); .txt: results only |
