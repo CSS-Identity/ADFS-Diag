@@ -182,4 +182,4 @@ Zip ファイルダウンロードするには、緑色の「code」ボタンを
 | HOSTNAME-Microsoft.IdentityServer.ProxyService.exe.config | プロキシ サービスの構成ファイル |
 | transcript_output.txt | スクリプト実行に関する診断/テレメトリ情報 |
 | Wid \ error<int>.log | WID エラーログ (WID 展開時のみ収集、ファイルの累積サイズが 10MB 以下の場合) |
-| TLS-Diagnostics \ HOSTNAME-TLS-Diagnostics.html / .json / .txt | TLS/SSL 診断レポート。クライアント証明書エンドポイント (TlsClientPort) への TLS 接続: WAP では AD FS バックエンド、この WAP、およびその他の WAP サーバー、AD FS プライマリ ノード (2016 以降) ではすべてのファーム ノード。各サーバーが送信する証明書の一覧と、発行者リスト (CTL) の比較。.html: ブラウザーで開く、.json: すべてのデータ (`Get-Content -Raw <file> \| ConvertFrom-Json`)、.txt: 結果のみ |
+| TLS-Diagnostics \ HOSTNAME-TLS-Diagnostics.html / .json / .txt | TLS/SSL 診断レポート。クライアント証明書エンドポイント (TlsClientPort) への TLS 接続: WAP では AD FS バックエンド、この WAP、およびその他の WAP サーバー、AD FS プライマリ ノード (2016 以降) ではすべてのファーム ノード。各サーバーが送信する証明書の一覧と、発行者リスト (CTL) の比較。すべての AD FS サーバーと WAP: TLS レジストリ設定 (SCHANNEL の値、プロトコル、暗号スイートの順序、.NET Framework) と検出結果。.html: ブラウザーで開く、.json: すべてのデータ、.txt: 結果、および .json を読みやすい概要として表示するコマンド |

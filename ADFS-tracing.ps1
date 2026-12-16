@@ -1,7 +1,7 @@
 ﻿############################################################################################################
 # ADFS troubleshooting - Data Collection
-# Supported OS versions: Windows Server 2012 to Server 2025
-# Supported role: ADFS on 2012 to 2025, ADFS proxy server (2012) and Web Application Proxy (2012 R2 to 2025)
+# Supported OS versions: Windows Server 2012 R2 to Server 2025
+# Supported role: ADFS and Web Application Proxy on 2012 R2 to 2025
 #
 # ENCODING: save this file as UTF-8 WITH BOM. Windows PowerShell 5.1 reads files without a BOM as ANSI,
 #           which corrupts the Japanese, Chinese and Arabic UI texts (and can break parsing).
@@ -448,10 +448,7 @@ $Filescollector = 'copy /y %windir%\debug\netlogon.*  ',`
 'GPResult /f /h %COMPUTERNAME%-GPReport.html',`
 'systeminfo > %COMPUTERNAME%-sysinfo.txt',`
 'regedit /e %COMPUTERNAME%-reg-NTDS-port-and-other-params.txt HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\NTDS\parameters',`
-'regedit /e %COMPUTERNAME%-reg-NETLOGON-port-and-other-params.txt HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Netlogon\parameters',`
-'regedit /e %COMPUTERNAME%-reg-schannel.txt HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\SecurityProviders\SCHANNEL',`
-'regedit /e %COMPUTERNAME%-reg-Cryptography_registry.txt HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Cryptography',`
-'regedit /e %COMPUTERNAME%-reg-ciphers_policy_registry.txt HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Cryptography\Configuration\SSL'
+'regedit /e %COMPUTERNAME%-reg-NETLOGON-port-and-other-params.txt HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Netlogon\parameters'
 
 #Enum forDotNetReleases
 #https://learn.microsoft.com/en-us/dotnet/framework/migration-guide/how-to-determine-which-versions-are-installed#version_table
@@ -482,7 +479,6 @@ $fxversions = @{
         ".NET Framework 4.8.1 (Win11 2025)"     = 533509
         ".NET Framework 4.8.1 (Win11 26300)"    = 534296
 }
-
 #endregion
 ##########################################################################
 #region Localization
@@ -2141,8 +2137,6 @@ function Get-CertificatesFromStore {
     return $certcollection
 }
 
-# Returns provider, exportability and key spec of a certificate's private key, for CAPI (CSP) and CNG (KSP) keys.
-# The legacy .PrivateKey property only works for CAPI keys; for CNG keys it returns $null, so the RSA/ECDsa extension methods are used.
 function Get-CertificateKeyInfo {
     param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
 
@@ -2181,8 +2175,6 @@ function Get-CertificateKeyInfo {
     return [PSCustomObject]@{ Exportable = $null; ProviderName = 'unknown'; Keyspec = 'unknown' }
 }
 
-# Returns the subkey names (certificate thumbprints) under an HKLM key as a case-insensitive set; empty set if the key is missing.
-# Used by Get-CertificateReport: one registry read per store instead of 2x Test-Path per certificate (much faster).
 function Get-ThumbprintSet([string]$subKeyPath) {
     $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($subKeyPath)
@@ -3205,18 +3197,6 @@ Function Test-ADFSFarmnameIsNotCNAME {
 }
 
 function Get-ADFSFarmNameFromSSLBinding {
-    <#
-    .SYNOPSIS
-    Retrieves the ADFS farm name from SSL certificate bindings.
-    
-    .DESCRIPTION
-    This function examines SSL certificate bindings to identify the ADFS farm hostname.
-    It filters out localhost, enterprise registration, and certificate authentication endpoints
-    to find the primary ADFS service hostname.
-    
-    .OUTPUTS
-    String - Returns the first valid ADFS farm hostname found, or $null if none found.
-    #>
     
     try {
         # Get all SSL certificate bindings first
@@ -3243,10 +3223,6 @@ function Get-ADFSFarmNameFromSSLBinding {
 }
 
 function Resolve-ADFSServiceAccount {
-    <#
-        Tries to resolve the AD FS service account
-        For Status other than Found, Error explains why and the AD details are empty.
-    #>
     param([string]$AccountName)
 
     $result = [PSCustomObject]@{
@@ -3882,6 +3858,102 @@ function Get-ClientTlsEndpointName {
 }
 #endregion
 
+#region Registry export in .reg format (replaces regedit /e)
+function Get-RegistryExport {
+    # Reads a key with all subkeys, like "regedit /e". Returns:
+    #   Exists : $false if the key could not be opened (then Lines holds only the header)
+    #   Lines  : the .reg file text (Windows Registry Editor Version 5.00), one string per line
+    #   Values : one entry per value (Key, Name, Type, Data) for the report / JSON
+    #   Errors : subkeys that could not be read (they are left out of Lines, like an export without access)
+    param([string]$Path)   # e.g. HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Cryptography
+    $roots = @{ 'HKEY_LOCAL_MACHINE' = [Microsoft.Win32.Registry]::LocalMachine; 'HKEY_CURRENT_USER' = [Microsoft.Win32.Registry]::CurrentUser
+                'HKEY_CLASSES_ROOT' = [Microsoft.Win32.Registry]::ClassesRoot; 'HKEY_USERS' = [Microsoft.Win32.Registry]::Users }
+    $rootName, $subPath = $Path -split '\\', 2
+    if (-not $roots.ContainsKey($rootName)) { throw "Unknown registry root '$rootName'. Use the full name, e.g. HKEY_LOCAL_MACHINE." }
+
+    $lines  = [System.Collections.Generic.List[string]]::new()
+    $values = [System.Collections.Generic.List[object]]::new()
+    $errors = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('Windows Registry Editor Version 5.00')
+    $lines.Add('')
+
+    # "name"=hex(n):xx,xx,... wrapped like regedit: a line ends with "\" once it passes column 76
+    $hexValue = {
+        param([string]$prefix, [byte[]]$bytes)
+        $sb = [System.Text.StringBuilder]::new($prefix)
+        $pos = $prefix.Length
+        for ($i = 0; $i -lt $bytes.Length; $i++) {
+            [void]$sb.Append($bytes[$i].ToString('x2')); $pos += 2
+            if ($i -lt $bytes.Length - 1) {
+                [void]$sb.Append(','); $pos++
+                if ($pos -gt 76) { [void]$sb.Append("\`r`n  "); $pos = 2 }
+            }
+        }
+        $sb.ToString() -split "`r`n"
+    }
+    $quote = { param([string]$s) '"' + $s.Replace('\', '\\').Replace('"', '\"') + '"' }
+
+    $walk = {
+        param($key, [string]$fullName)
+        $lines.Add("[$fullName]")
+        # default value first, then the others in registry order (as regedit does)
+        $names = @($key.GetValueNames())
+        $names = @($names | Where-Object { $_ -eq '' }) + @($names | Where-Object { $_ -ne '' })
+        foreach ($n in $names) {
+            $kind = $key.GetValueKind($n)
+            $data = $key.GetValue($n, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $label = if ($n -eq '') { '@' } else { & $quote $n }
+            switch ($kind) {
+                'String' {
+                    $lines.Add("$label=$(& $quote $data)"); $type = 'REG_SZ'; $show = [string]$data }
+                'DWord' {
+                    $u = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$data), 0)
+                    $lines.Add("$label=dword:$($u.ToString('x8'))"); $type = 'REG_DWORD'; $show = "$u (0x$($u.ToString('x8')))" }
+                'QWord' {
+                    foreach ($l in (& $hexValue "$label=hex(b):" ([BitConverter]::GetBytes([long]$data)))) { $lines.Add($l) }
+                    $u = [BitConverter]::ToUInt64([BitConverter]::GetBytes([long]$data), 0)
+                    $type = 'REG_QWORD'; $show = "$u (0x$($u.ToString('x16')))" }
+                'ExpandString' {
+                    foreach ($l in (& $hexValue "$label=hex(2):" ([System.Text.Encoding]::Unicode.GetBytes([string]$data + "`0")))) { $lines.Add($l) }
+                    $type = 'REG_EXPAND_SZ'; $show = [string]$data }
+                'MultiString' {
+                    $bytes = [System.Text.Encoding]::Unicode.GetBytes((@($data | ForEach-Object { "$_`0" }) -join '') + "`0")
+                    foreach ($l in (& $hexValue "$label=hex(7):" $bytes)) { $lines.Add($l) }
+                    $type = 'REG_MULTI_SZ'; $show = @($data) -join "`r`n" }
+                'Binary' {
+                    foreach ($l in (& $hexValue "$label=hex:" ([byte[]]$data))) { $lines.Add($l) }
+                    $type = 'REG_BINARY'; $show = (@([byte[]]$data | ForEach-Object { $_.ToString('x2') }) -join ' ') }
+                default {
+                    # REG_NONE and rare types: .NET gives the raw bytes, but not always the type number
+                    $bytes = if ($data -is [byte[]]) { $data } else { [byte[]]@() }
+                    $num = if ($kind -eq 'None') { '0' } else { '?' }
+                    foreach ($l in (& $hexValue "$label=hex(${num}):" $bytes)) { $lines.Add($l) }
+                    $type = "type $kind"; $show = (@($bytes | ForEach-Object { $_.ToString('x2') }) -join ' ') }
+            }
+            $values.Add([pscustomobject][ordered]@{ Key = $fullName; Name = $(if ($n -eq '') { '(Default)' } else { $n }); Type = $type; Data = $show })
+        }
+        $lines.Add('')
+        foreach ($sub in $key.GetSubKeyNames()) {
+            $child = $null
+            try { $child = $key.OpenSubKey($sub) } catch { $errors.Add("$fullName\$sub : $($_.Exception.GetBaseException().Message)") }
+            if ($child) { try { & $walk $child "$fullName\$sub" } finally { $child.Dispose() } }
+        }
+    }
+
+    $top = $null
+    try { $top = $roots[$rootName].OpenSubKey($subPath) } catch { $errors.Add("$Path : $($_.Exception.GetBaseException().Message)") }
+    if ($top) { try { & $walk $top $Path } finally { $top.Dispose() } }
+    elseif (-not $errors.Count) { $errors.Add("$Path : key does not exist") }
+    [pscustomobject]@{ Path = $Path; Exists = [bool]$top; Lines = $lines; Values = $values; Errors = $errors }
+}
+
+function Save-RegistryExport {
+    # writes the .reg text like regedit: UTF-16 LE with BOM, CRLF, ending with an empty line
+    param($Export, [string]$File)
+    [IO.File]::WriteAllText($File, (($Export.Lines -join "`r`n") + "`r`n"), [System.Text.Encoding]::Unicode)
+}
+#endregion
+
 #region Report helper: structure and writers (HTML, JSON, txt)
 # A report has sections; a section has fields (label/value), tables (rows with optional row or cell status),
 # notes, findings (severity + text) and expandable details. Checks only fill the structure; Save-DiagReport writes it.
@@ -3909,6 +3981,7 @@ function New-DiagSection {
         Notes    = [System.Collections.Generic.List[string]]::new()
         Findings = [System.Collections.Generic.List[object]]::new()
         Details  = [System.Collections.Generic.List[object]]::new()
+        Data     = $null     # optional raw data for the JSON file (not shown in HTML / txt)
     }
 }
 
@@ -3950,9 +4023,23 @@ function Add-DiagRow {
 }
 
 function Add-DiagDetails {
-    # expandable part of a section (HTML <details>); holds one table
-    param($Section, [string]$Title, $Table)
-    $Section.Details.Add([pscustomobject][ordered]@{ Title = $Title; Table = $Table })
+    # expandable part of a section (HTML <details>); holds one table or a preformatted text.
+    # A text is only written to the HTML file, not to the JSON file (put the data into Section.Data instead).
+    param($Section, [string]$Title, $Table, [string]$Text)
+    $Section.Details.Add([pscustomobject][ordered]@{ Title = $Title; Table = $Table; Text = $(if ($Text) { $Text } else { $null }) })
+}
+
+function New-DiagDetailsGroup {
+    # list of expandable entries (e.g. one per server), added to Section.Tables so it keeps its place between the tables
+    param([string]$Title)
+    [pscustomobject][ordered]@{ Title = $Title; Items = [System.Collections.Generic.List[object]]::new() }
+}
+
+function Add-DiagDetailsItem {
+    # one entry: Title is the always visible line, Table the expanded content (none: the line cannot be expanded);
+    # Status colours the line
+    param($Group, [string]$Title, $Table, [string]$Status)
+    $Group.Items.Add([pscustomobject][ordered]@{ Title = $Title; Status = $(if ($Status) { $Status } else { $null }); Table = $Table })
 }
 
 function Get-DiagSectionStatus {
@@ -3973,7 +4060,7 @@ h3{font-size:15px;margin:18px 0 4px 0}
 table{border-collapse:collapse} th,td{border:1px solid #ccc;padding:3px 8px;text-align:left;vertical-align:top;white-space:nowrap}
 th{background:#eee}
 table.fields th{background:#f6f6f6;font-weight:600}
-.wrap{overflow:auto;max-height:75vh;max-width:100%;margin:4px 0}
+.wrap{margin:4px 0}
 .wrap thead th{position:sticky;top:0;z-index:2}
 .wrap td:first-child{position:sticky;left:0;background:#fff;z-index:1}
 .wrap thead th:first-child{left:0;z-index:3}
@@ -3986,6 +4073,10 @@ td.s-Skipped,.wrap td.s-Skipped,li.s-Skipped,span.s-Skipped{background:#eeeeee}
 ul.findings,ul.notes{padding-left:0;list-style:none} ul.findings li,ul.notes li{padding:4px 8px;margin:3px 0;border:1px solid #ddd}
 p.note{color:#555;margin:2px 0 10px 0}
 details{margin:10px 0} summary{cursor:pointer;font-weight:600}
+details.item,div.item{margin:3px 0;border:1px solid #ddd} details.item summary,div.item{padding:4px 8px}
+div.item{padding-left:24px;font-weight:600} details.item .wrap{margin:4px 8px 8px 24px}
+summary.s-Warning,div.item.s-Warning{background:#fff3cd} summary.s-Error,div.item.s-Error{background:#f8d7da}
+pre{font-family:Consolas,"Courier New",monospace;font-size:12px;background:#f8f8f8;border:1px solid #ddd;padding:6px 8px;overflow:auto;max-height:75vh;margin:4px 0}
 '@
     $tableHtml = {
         param($t)
@@ -4035,7 +4126,16 @@ details{margin:10px 0} summary{cursor:pointer;font-weight:600}
             foreach ($f in $s.Findings) { [void]$sb.Append("<li class=""s-$($f.Severity)""><b>$(& $enc $f.Severity):</b> $(& $enc $f.Text)</li>") }
             [void]$sb.Append('</ul>')
         }
-        foreach ($t in $s.Tables) { [void]$sb.Append((& $tableHtml $t)) }
+        foreach ($t in $s.Tables) {
+            if (-not $t.PSObject.Properties['Items']) { [void]$sb.Append((& $tableHtml $t)); continue }
+            # details group: one expandable entry per item
+            if ($t.Title) { [void]$sb.Append("<h3>$(& $enc $t.Title)</h3>") }
+            foreach ($it in $t.Items) {
+                $cls = if ($it.Status) { " class=""s-$($it.Status)""" } else { '' }
+                if ($it.Table) { [void]$sb.Append("<details class=""item""><summary$cls>$(& $enc $it.Title)</summary>$(& $tableHtml $it.Table)</details>") }
+                else { [void]$sb.Append("<div class=""item$(if ($it.Status) { " s-$($it.Status)" })"">$(& $enc $it.Title)</div>") }
+            }
+        }
         if ($s.Notes.Count) {
             [void]$sb.Append('<h3>Notes</h3><ul class="notes">')
             foreach ($n in $s.Notes) { [void]$sb.Append("<li>$(& $enc $n)</li>") }
@@ -4043,7 +4143,8 @@ details{margin:10px 0} summary{cursor:pointer;font-weight:600}
         }
         foreach ($d in $s.Details) {
             [void]$sb.Append("<details><summary>$(& $enc $d.Title)</summary>")
-            [void]$sb.Append((& $tableHtml $d.Table))
+            if ($d.Table) { [void]$sb.Append((& $tableHtml $d.Table)) }
+            if ($d.Text)  { [void]$sb.Append("<pre>$([System.Net.WebUtility]::HtmlEncode($d.Text))</pre>") }
             [void]$sb.Append('</details>')
         }
     }
@@ -4060,7 +4161,28 @@ function ConvertTo-DiagText {
     $lines += Format-ReportLines 'Created'  $Report.Created 8
     $lines += ''
     $lines += "Full report: open $BaseName.html in a browser."
-    $lines += "All data:    Get-Content -Raw .\$BaseName.json | ConvertFrom-Json"
+    $lines += 'Summary of all data as text: copy the following lines into PowerShell in this folder.'
+    $lines += ''
+    # command that prints the JSON file as text: sections with status and findings, then every table (also those of expandable entries)
+    $command = @'
+$r = Get-Content -Raw .\<BASENAME>.json | ConvertFrom-Json
+foreach ($s in $r.Sections) {
+    "`n=== $($s.Title): $($s.Status) ==="
+    $s.Findings | ForEach-Object { "$($_.Severity): $($_.Text)" }
+    foreach ($t in $s.Tables) {
+        $parts = if ($t.Items) { $t.Items | ForEach-Object { [pscustomobject]@{ Head = "$($t.Title) - $($_.Title)"; Table = $_.Table } } }
+                 else { [pscustomobject]@{ Head = $t.Title; Table = $t } }
+        foreach ($p in $parts) {
+            "`n-- $($p.Head)"
+            if ($p.Table) {
+                ($p.Table.Rows | ForEach-Object { $row = [ordered]@{}; for ($i = 0; $i -lt $p.Table.Columns.Count; $i++) { $row[$p.Table.Columns[$i]] = $_.Cells[$i] }; [pscustomobject]$row } |
+                    Format-Table -AutoSize -Wrap | Out-String -Width 250).Trim()
+            }
+        }
+    }
+}
+'@
+    $lines += @($command.Replace('<BASENAME>', $BaseName) -split "`r?`n")
     foreach ($s in $Report.Sections) {
         $lines += ''
         $lines += "== $($s.Title) =="
@@ -4077,13 +4199,25 @@ function ConvertTo-DiagText {
 function Save-DiagReport {
     # writes <Path>\<FolderName>\<COMPUTERNAME>-<FolderName>.html / .json / .txt (UTF-8 with BOM); returns the folder
     param($Report, [string]$Path, [string]$FolderName = 'TLS-Diagnostics')
+    # full path: the .NET file methods resolve a relative path against the process directory, not the PowerShell location
+    $Path = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
     foreach ($s in $Report.Sections) { $s.Status = Get-DiagSectionStatus $s }
     $folder = Join-Path $Path $FolderName
     if (-not (Test-Path $folder)) { New-Item -ItemType Directory -Path $folder | Out-Null }
     $base = "$($Report.ComputerName)-$FolderName"
     $utf8 = New-Object System.Text.UTF8Encoding($true)
     [IO.File]::WriteAllText((Join-Path $folder "$base.html"), (ConvertTo-DiagHtml $Report), $utf8)
-    [IO.File]::WriteAllText((Join-Path $folder "$base.json"), ($Report | ConvertTo-Json -Depth 10), $utf8)
+    # JSON: details texts left out (they repeat Section.Data as text, e.g. the registry exports)
+    $json = [pscustomobject][ordered]@{
+        Title = $Report.Title; ComputerName = $Report.ComputerName; Role = $Report.Role; Created = $Report.Created
+        Sections = @($Report.Sections | ForEach-Object {
+            [pscustomobject][ordered]@{
+                Id = $_.Id; Title = $_.Title; Status = $_.Status; Fields = $_.Fields; Tables = $_.Tables; Notes = $_.Notes; Findings = $_.Findings
+                Details = [object[]]@($_.Details | Where-Object { $_.Table } | ForEach-Object { [pscustomobject][ordered]@{ Title = $_.Title; Table = $_.Table } })
+                Data = $_.Data
+            } })
+    }
+    [IO.File]::WriteAllText((Join-Path $folder "$base.json"), ($json | ConvertTo-Json -Depth 10), $utf8)
     [IO.File]::WriteAllLines((Join-Path $folder "$base.txt"), [string[]](ConvertTo-DiagText $Report $base), $utf8)
     $folder
 }
@@ -4126,25 +4260,28 @@ function Add-ClientTlsComparison {
         }
     }
 
-    # certificates sent in the TLS handshake, in chain order; a server that sends the same certificates as one listed before gets one row
-    $certs = New-DiagTable -Title 'Certificates sent in the TLS handshake' -Columns 'Server', 'No.', 'Certificate', 'Issued by'
-    $listed = @()
+    # certificates sent in the TLS handshake, in chain order: one expandable entry per server, marked if its chain has a warning
+    $certs = New-DiagDetailsGroup 'Certificates sent in the TLS handshake'
+    $listed = @(); $chainFindings = @()
     foreach ($s in $Servers) {
-        $sent = @($s.Result.SentCerts | Where-Object { $_ })
+        $sent  = @($s.Result.SentCerts | Where-Object { $_ })
+        $found = @(Get-ServerChainFindings $s.Label $s.Result)
+        $chainFindings += $found
         $same = $null
         if ($sent.Count) { $same = $listed | Where-Object { ($_.Result.SentCerts.Thumbprint -join ',') -eq ($sent.Thumbprint -join ',') } | Select-Object -First 1 }
-        if ($sent.Count -eq 0) { Add-DiagRow $certs @($s.Label, '', 'none received', '') }
-        elseif ($same) { Add-DiagRow $certs @($s.Label, '', "the same $($sent.Count) certificates as $($same.Label)", '') }
-        else {
+        $t = $null
+        if ($sent.Count) {
+            $t = New-DiagTable -Columns 'No.', 'Certificate', 'Issued by'
             $i = 0
-            foreach ($c in $sent) { $i++; Add-DiagRow $certs @($(if ($i -eq 1) { $s.Label } else { '' }), $i, (Get-IssuerShortName $c.Subject), (Get-IssuerShortName $c.Issuer)) }
-            $listed += $s
+            foreach ($c in $sent) { $i++; Add-DiagRow $t @($i, (Get-IssuerShortName $c.Subject), (Get-IssuerShortName $c.Issuer)) }
         }
+        $title = if ($sent.Count -eq 0) { "$($s.Label): none received" }
+                 elseif ($same) { "$($s.Label): $($sent.Count) certificate(s), the same as $($same.Label)" }
+                 else { "$($s.Label): $($sent.Count) certificate(s)" }
+        if ($sent.Count -and -not $same) { $listed += $s }
+        Add-DiagDetailsItem $certs $title $t -Status $(if ($found | Where-Object { $_ -like 'Warning:*' }) { 'Warning' })
     }
     $Section.Tables.Add($certs)
-
-    $chainFindings = @()
-    foreach ($s in $Servers) { $chainFindings += Get-ServerChainFindings $s.Label $s.Result }
 
     # which servers are compared: optional servers without connection are left out as information
     $reached  = @($Servers | Where-Object { -not ($_.Optional -and -not $_.Result.Connected) })
@@ -4177,13 +4314,26 @@ function Add-ClientTlsComparison {
     $entries | Group-Object Name | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Group | ForEach-Object { $_.Name = $_.Dn } }
     $entries = @($entries | Sort-Object Shared, @{ Expression = 'Pattern'; Descending = $true }, Name)
     if ($entries.Count) {
-        $ctl = New-DiagTable -Title 'Issuer list (CTL)' -Columns (@('Issuer') + @($compared | ForEach-Object { $_.Label }))
+        # column headers: host name without domain ("adfs1.contoso.com (this server)" -> "adfs1 (this server)");
+        # full labels if two short names would be the same. The full names are in the Connections table.
+        $hosts = @(); $heads = @()
+        foreach ($s in $compared) {
+            if ($s.Label -notmatch '^\d+\.\d+\.\d+\.\d+' -and $s.Label -match '^([^.\s]+)\.\S+(.*)$') { $hosts += $Matches[1]; $heads += $Matches[1] + $Matches[2] }
+            else { $hosts += $s.Label; $heads += $s.Label }
+        }
+        if (@($hosts | Sort-Object -Unique).Count -ne $hosts.Count) { $heads = @($compared | ForEach-Object { $_.Label }) }
+        $ctl = New-DiagTable -Columns (@('Issuer') + $heads)
         foreach ($e in $entries) {
             $cells = @($e.Name) + @($e.In | ForEach-Object { if ($_) { 'yes' } else { 'no' } })
             $cellStatus = @($null) + @($e.In | ForEach-Object { if ($_) { $null } else { 'Warning' } })
             Add-DiagRow $ctl $cells -CellStatus $cellStatus
         }
-        $Section.Tables.Add($ctl)
+        # expandable like the certificates; the line is marked if the lists differ
+        $diff = @($entries | Where-Object { -not $_.Shared }).Count
+        $ctlGroup = New-DiagDetailsGroup 'Issuer list (CTL)'
+        $ctlTitle = if ($diff) { "$($entries.Count) issuer(s), $diff not sent by every server" } else { "$($entries.Count) issuer(s), sent by every server" }
+        Add-DiagDetailsItem $ctlGroup $ctlTitle $ctl -Status $(if ($diff) { 'Warning' })
+        $Section.Tables.Add($ctlGroup)
         $full = New-DiagTable -Columns 'Issuer', 'Distinguished name'
         foreach ($e in ($entries | Sort-Object Name)) { Add-DiagRow $full @((Get-IssuerShortName $e.Dn), $e.Dn) }
         Add-DiagDetails $Section 'Issuer names in full' $full
@@ -4240,16 +4390,16 @@ function Get-WapClientTlsSection {
         @{ Label = 'AD FS backend'
            Result = Get-ClientTlsIssuerList -ConnectHost $tlsHost -Port $port -TlsHostName $tlsHost -TimeoutSeconds $TimeoutSeconds
            # TLS inspection only applies to the backend connection; this WAP is reached over 127.0.0.1
-           EmptyListNote = "Possible causes: TLS inspection between this WAP and the AD FS backend, or SendTrustedIssuerList = 0 on the AD FS backend ($schannelKey)." }
+           EmptyListNote = "Possible causes: TLS inspection between this WAP and the AD FS backend, or SendTrustedIssuerList not set or 0 on the AD FS backend ($schannelKey)." }
         @{ Label = "This WAP ($env:COMPUTERNAME)"
            Result = Get-ClientTlsIssuerList -ConnectHost '127.0.0.1' -Port $port -TlsHostName $tlsHost -TimeoutSeconds $TimeoutSeconds
-           EmptyListNote = "Possible cause: SendTrustedIssuerList = 0 ($schannelKey). Value on this WAP: $(Get-SendTrustedIssuerListText)." }
+           EmptyListNote = "Possible cause: SendTrustedIssuerList not set or 0 ($schannelKey). Value on this WAP: $(Get-SendTrustedIssuerListText)." }
     )
     foreach ($name in $others) {
         # DNS, hosts files and firewalls between WAP servers are often not set up for this, so no connection is information only
         $servers += @{ Label = $name; Optional = $true
                        Result = Get-ClientTlsIssuerList -ConnectHost $name -Port $port -TlsHostName $tlsHost -TimeoutSeconds $OtherWapTimeoutSeconds
-                       EmptyListNote = "Possible cause: SendTrustedIssuerList = 0 on that WAP ($schannelKey)." }
+                       EmptyListNote = "Possible cause: SendTrustedIssuerList not set or 0 on that WAP ($schannelKey)." }
     }
     Add-ClientTlsComparison $section $servers
     $section
@@ -4283,7 +4433,7 @@ function Get-FarmClientTlsSection {
     $schannelKey = 'HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL'
     $servers = foreach ($fqdn in $nodes) {
         $isThis = $fqdn.Split('.')[0] -eq $env:COMPUTERNAME
-        $note = "Possible cause: SendTrustedIssuerList = 0 on that node ($schannelKey)."
+        $note = "Possible cause: SendTrustedIssuerList not set or 0 on that node ($schannelKey)."
         if ($isThis) { $note += " Value on this server: $(Get-SendTrustedIssuerListText)." }
         @{ Label  = $(if ($isThis) { "$fqdn (this server)" } else { $fqdn })
            Result = Get-ClientTlsIssuerList -ConnectHost $fqdn -Port $port -TlsHostName $tlsHost -TimeoutSeconds $TimeoutSeconds
@@ -4293,10 +4443,154 @@ function Get-FarmClientTlsSection {
     $section
 }
 
+#endregion
+
+#region TLS checks: registry settings (SCHANNEL, cipher suite order, .NET Framework)
+
+function Get-TlsRegistrySection {
+    # SCHANNEL values, cipher suite order and .NET Framework TLS values of this computer. Values that are not present
+    # are not shown, except SendTrustedIssuerList. Writes the three registry exports as .reg files to $BackupPath
+    # (the file names of the former regedit exports).
+    param([string]$BackupPath)
+    $section = New-DiagSection 'registry' 'TLS registry settings'
+    $exports = @(
+        @{ Path = 'HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\SecurityProviders\SCHANNEL'; File = "$env:COMPUTERNAME-reg-schannel.txt" }
+        @{ Path = 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Cryptography'; File = "$env:COMPUTERNAME-reg-Cryptography_registry.txt" }
+        @{ Path = 'HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Cryptography\Configuration\SSL'; File = "$env:COMPUTERNAME-reg-ciphers_policy_registry.txt" }
+    )
+    $readErrors = @()
+    foreach ($e in $exports) {
+        $e.Export = Get-RegistryExport $e.Path
+        # a key that does not exist (e.g. no cipher suite policy) gets no file, as with regedit
+        if ($e.Export.Exists -and $BackupPath) {
+            try { Save-RegistryExport $e.Export (Join-Path $BackupPath $e.File) }
+            catch { $section.Notes.Add("$($e.File) could not be written: $($_.Exception.Message)") }
+        }
+        $readErrors += @($e.Export.Errors | Where-Object { $_ -notmatch ' : key does not exist$' })
+    }
+    $short = { param([string]$key) $key -replace '^HKEY_LOCAL_MACHINE', 'HKLM' }
+    # REG_DWORD 0-9 as the number only, larger values with hex (e.g. 4294967295 (0xffffffff))
+    $show  = { param($v) if ($v.Type -eq 'REG_DWORD' -and $v.Data -match '^(\d) ') { $Matches[1] } else { $v.Data } }
+    $num   = { param($v) if ($v -and $v.Type -eq 'REG_DWORD' -and $v.Data -match '^(\d+)') { [uint32]$Matches[1] } }
+
+    # SCHANNEL values (without the protocol values, they get their own table)
+    $schPath = $exports[0].Path
+    $sch = @($exports[0].Export.Values | Where-Object { -not ($_.Name -eq '(Default)' -and $_.Type -eq 'REG_SZ' -and $_.Data -eq '') })
+    $rel = { param([string]$key) 'SCHANNEL' + $key.Substring($schPath.Length) }
+    $protoPattern = '\\Protocols\\([^\\]+)\\(Client|Server)$'
+    $isProto = { param($v) $v.Key -match $protoPattern -and ('Enabled', 'DisabledByDefault' -contains $v.Name) }
+
+    $tbl = New-DiagTable -Title 'SCHANNEL values' -Columns 'Key', 'Value', 'Data'
+    $stil = $sch | Where-Object { $_.Key -eq $schPath -and $_.Name -eq 'SendTrustedIssuerList' } | Select-Object -First 1
+    if (-not $stil -or (& $num $stil) -eq 0) {
+        Add-DiagRow $tbl @('SCHANNEL', 'SendTrustedIssuerList', $(if ($stil) { & $show $stil } else { 'not set' })) -Status 'Warning'
+        Add-DiagFinding $section 'Warning' "SendTrustedIssuerList is $(if ($stil) { '0' } else { 'not set' }). This server sends an empty issuer list (CTL) when it asks for a client certificate. Set SendTrustedIssuerList to 1 (REG_DWORD, $(& $short $schPath))."
+    } else {
+        Add-DiagRow $tbl @('SCHANNEL', 'SendTrustedIssuerList', (& $show $stil))
+    }
+    # renegotiation values: must not be set
+    $renego = 'AllowInsecureRenegoClients', 'AllowInsecureRenegoServers', 'DisableRenegoOnServer', 'DisableRenegoOnClient'
+    foreach ($v in $sch) {
+        if ($v -eq $stil -or (& $isProto $v)) { continue }
+        $bad = $renego -contains $v.Name
+        Add-DiagRow $tbl @((& $rel $v.Key), $v.Name, (& $show $v)) -Status $(if ($bad) { 'Error' })
+        if ($bad) { Add-DiagFinding $section 'Error' "$($v.Name) is set ($(& $short $v.Key)). Delete this value." }
+    }
+    $section.Tables.Add($tbl)
+
+    # protocols: one row per protocol that has Enabled or DisabledByDefault set for client or server
+    $protoVals = @($sch | Where-Object { & $isProto $_ })
+    if ($protoVals.Count) {
+        $pt = New-DiagTable -Title 'Protocols' -Columns 'Protocol', 'Client Enabled', 'Client DisabledByDefault', 'Server Enabled', 'Server DisabledByDefault'
+        $names = @($protoVals | ForEach-Object { if ($_.Key -match $protoPattern) { $Matches[1] } } | Select-Object -Unique)
+        foreach ($p in $names) {
+            $cells = @($p); $cellStatus = @($null)
+            foreach ($side in 'Client', 'Server') {
+                foreach ($n in 'Enabled', 'DisabledByDefault') {
+                    $v = $protoVals | Where-Object { $_.Key -eq "$schPath\Protocols\$p\$side" -and $_.Name -eq $n } | Select-Object -First 1
+                    $cells += $(if ($v) { & $show $v } else { 'not set' })
+                    # TLS 1.2: Enabled = 0 or DisabledByDefault not 0 -> warning
+                    $off = $p -eq 'TLS 1.2' -and $v -and $null -ne (& $num $v) -and
+                           (($n -eq 'Enabled' -and (& $num $v) -eq 0) -or ($n -eq 'DisabledByDefault' -and (& $num $v) -ne 0))
+                    $cellStatus += $(if ($off) { 'Warning' } else { $null })
+                    if ($off -and $n -eq 'Enabled') { Add-DiagFinding $section 'Warning' "TLS 1.2 is disabled for $side (SCHANNEL\Protocols\TLS 1.2\$side, Enabled = 0). Set Enabled to 1 or delete the value." }
+                    if ($off -and $n -eq 'DisabledByDefault') { Add-DiagFinding $section 'Warning' "TLS 1.2 is disabled by default for $side (SCHANNEL\Protocols\TLS 1.2\$side, DisabledByDefault = $(& $show $v)). Set DisabledByDefault to 0 or delete the value." }
+                }
+            }
+            Add-DiagRow $pt $cells -CellStatus $cellStatus
+        }
+        $section.Tables.Add($pt)
+    }
+
+    # cipher suite order: group policy first, then the local setting
+    $cryPath = $exports[1].Path
+    $order = $null
+    foreach ($src in @(
+            @{ Name = 'Group policy'; Export = $exports[2].Export; Key = "$($exports[2].Path)\00010002" }
+            @{ Name = 'Local setting'; Export = $exports[1].Export; Key = "$cryPath\Configuration\Local\SSL\00010002" }
+            @{ Name = 'Local setting'; Export = $exports[1].Export; Key = "$cryPath\Configuration\Local\Default\00010002" })) {
+        $v = $src.Export.Values | Where-Object { $_.Key -eq $src.Key -and $_.Name -eq 'Functions' } | Select-Object -First 1
+        # group policy writes one comma-separated string (REG_SZ), the local setting a REG_MULTI_SZ
+        $suites = if ($v) { @($v.Data -split '[\r\n,]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) } else { @() }
+        if ($suites.Count) { $order = $src; $order.Suites = $suites; break }
+    }
+    if ($order) {
+        # expandable; the line tells which order applies: group policy or the local setting
+        $ct = New-DiagTable -Columns 'No.', 'Cipher suite'
+        $i = 0
+        foreach ($c in $order.Suites) { $i++; Add-DiagRow $ct @($i, $c) }
+        $cg = New-DiagDetailsGroup 'Cipher suite order'
+        Add-DiagDetailsItem $cg "$($order.Name) ($(& $short $order.Key)): $($order.Suites.Count) cipher suite(s)" $ct
+        $section.Tables.Add($cg)
+    }
+
+    # .NET Framework 4.x TLS values (64-bit and 32-bit)
+    $netVals = @()
+    foreach ($k in 'SOFTWARE\Microsoft\.NETFramework\v4.0.30319', 'SOFTWARE\WOW6432Node\Microsoft\.NETFramework\v4.0.30319') {
+        $key = $null
+        try { $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($k) } catch { $readErrors += "HKEY_LOCAL_MACHINE\$k : $($_.Exception.GetBaseException().Message)" }
+        if (-not $key) { continue }
+        try {
+            foreach ($n in 'SchUseStrongCrypto', 'SystemDefaultTlsVersions') {
+                $d = $key.GetValue($n)
+                if ($null -eq $d) { continue }
+                if ($key.GetValueKind($n) -eq 'DWord') {
+                    $u = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$d), 0)
+                    $type = 'REG_DWORD'; $data = "$u (0x$($u.ToString('x8')))"
+                } else { $type = "type $($key.GetValueKind($n))"; $data = [string]$d }
+                $netVals += [pscustomobject][ordered]@{ Key = "HKEY_LOCAL_MACHINE\$k"; Name = $n; Type = $type; Data = $data }
+            }
+        } finally { $key.Dispose() }
+    }
+    if ($netVals.Count) {
+        $nt = New-DiagTable -Title '.NET Framework' -Columns 'Key', 'Value', 'Data'
+        foreach ($v in $netVals) { Add-DiagRow $nt @((& $short $v.Key), $v.Name, (& $show $v)) }
+        $section.Tables.Add($nt)
+    }
+
+    foreach ($err in $readErrors) { $section.Notes.Add("Not readable: $err") }
+    foreach ($e in $exports) {
+        if ($e.Export.Exists) { Add-DiagDetails $section "Registry export: $($e.Path)" -Text ($e.Export.Lines -join "`r`n") }
+    }
+    $section.Data = [pscustomobject][ordered]@{
+        CipherSuiteOrderKey = $(if ($order) { $order.Key } else { $null })
+        CipherSuiteOrder    = $(if ($order) { $order.Suites } else { @() })
+        RegistryValues      = @(@($exports | ForEach-Object { $_.Export.Values }) + $netVals)
+        ReadErrors          = $readErrors
+    }
+    if (-not @($section.Findings | Where-Object { $_.Severity -in 'Error', 'Warning' }).Count) {
+        Add-DiagFinding $section 'Success' 'No registry setting needs a change.'
+    }
+    $section
+}
+
 function Invoke-TlsDiagnosticsReport {
     # builds and saves the TLS/SSL diagnostics report; returns the folder.
-    # IsProxy: WAP sections; IsPrimary (AD FS): farm section (2016 and later)
+    # IsProxy: WAP sections; IsPrimary (AD FS): farm section (2016 and later); the registry section on every server.
+    # The registry exports (.reg files) are written to $Path.
     param([string]$Path, [bool]$IsProxy, [bool]$IsPrimary, [version]$OsVersion = [Environment]::OSVersion.Version)
+    # full path for the .reg files (written with .NET, see Save-DiagReport)
+    $Path = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
     $role = if ($IsProxy) { 'Web Application Proxy' } elseif ($IsPrimary) { 'AD FS (primary node)' } else { 'AD FS (secondary node or role not known)' }
     $report = New-DiagReport -Title "TLS/SSL Diagnostics - $env:COMPUTERNAME" -Role $role
     if ($IsProxy) {
@@ -4309,6 +4603,7 @@ function Invoke-TlsDiagnosticsReport {
             $report.Sections.Add($s)
         }
     }
+    $report.Sections.Add((Get-TlsRegistrySection -BackupPath $Path))
     Save-DiagReport -Report $report -Path $Path
 }
 #endregion
@@ -4347,37 +4642,32 @@ Function Get-ADFSConfig {
             Write-Host "The AD FS service (adfssrv) is $adfsStateText. The proxy does not work without it." -ForegroundColor Yellow
         }
 
-        $proxyCmdlets = @()
-        if ($WinVer -eq [Version]"6.2.9200" ) { # ADFS proxy 2012
-            $proxyCmdlets = @('Get-AdfsProxyProperties')
+        # application publishing runs in its own service (appproxysvc)
+        $wapState = Get-ServiceState -Name 'appproxysvc'
+        $wapStateText = if ($wapState -eq 'NotFound') { 'not installed' } else { $wapState }
+        $statusText += "`r`nWeb Application Proxy service (appproxysvc): $wapStateText"
+        if ($wapState -ne 'Running') {
+            Write-Host "The Web Application Proxy service (appproxysvc) is $wapStateText. Client devices cannot access published web applications." -ForegroundColor Yellow
         }
-        else { # Web Application Proxy 2012 R2 and later: application publishing runs in its own service
-            $wapState = Get-ServiceState -Name 'appproxysvc'
-            $wapStateText = if ($wapState -eq 'NotFound') { 'not installed' } else { $wapState }
-            $statusText += "`r`nWeb Application Proxy service (appproxysvc): $wapStateText"
-            if ($wapState -ne 'Running') {
-                Write-Host "The Web Application Proxy service (appproxysvc) is $wapStateText. Client devices cannot access published web applications." -ForegroundColor Yellow
+        # appproxyctrl retrieves the configuration from AD FS and configures HTTP.sys for appproxysvc.
+        # appproxysvc starts it when needed, so "Stopped" alone is not a fault; "Disabled" is.
+        $ctrlState = Get-ServiceState -Name 'appproxyctrl'
+        if ($ctrlState -eq 'NotFound') {
+            $statusText += "`r`nWeb Application Proxy Controller service (appproxyctrl): not installed"
+        } else {
+            $ctrlStartType = Get-ServiceStartType -Name 'appproxyctrl'
+            $statusText += "`r`nWeb Application Proxy Controller service (appproxyctrl): $ctrlState, start type $ctrlStartType"
+            if ($ctrlStartType -eq 'Disabled') {
+                Write-Host "The Web Application Proxy Controller service (appproxyctrl) is disabled. Client devices cannot access published web applications." -ForegroundColor Yellow
             }
-            # appproxyctrl retrieves the configuration from AD FS and configures HTTP.sys for appproxysvc.
-            # appproxysvc starts it when needed, so "Stopped" alone is not a fault; "Disabled" is.
-            $ctrlState = Get-ServiceState -Name 'appproxyctrl'
-            if ($ctrlState -eq 'NotFound') {
-                $statusText += "`r`nWeb Application Proxy Controller service (appproxyctrl): not installed"
-            } else {
-                $ctrlStartType = Get-ServiceStartType -Name 'appproxyctrl'
-                $statusText += "`r`nWeb Application Proxy Controller service (appproxyctrl): $ctrlState, start type $ctrlStartType"
-                if ($ctrlStartType -eq 'Disabled') {
-                    Write-Host "The Web Application Proxy Controller service (appproxyctrl) is disabled. Client devices cannot access published web applications." -ForegroundColor Yellow
-                }
-            }
-            $proxyCmdlets = @(
-                'Get-WebApplicationProxyApplication'
-                'Get-WebApplicationProxyAvailableADFSRelyingParty'
-                'Get-WebApplicationProxyConfiguration'
-                'Get-WebApplicationProxyHealth'
-                'Get-WebApplicationProxySslCertificate'
-            )
         }
+        $proxyCmdlets = @(
+            'Get-WebApplicationProxyApplication'
+            'Get-WebApplicationProxyAvailableADFSRelyingParty'
+            'Get-WebApplicationProxyConfiguration'
+            'Get-WebApplicationProxyHealth'
+            'Get-WebApplicationProxySslCertificate'
+        )
         $statusText | Out-File "ADFS-ServiceStatus.txt"
 
         # one call per cmdlet; an error goes into the cmdlet's file instead of the console
@@ -4394,18 +4684,16 @@ Function Get-ADFSConfig {
             Write-Host "$($failedCmdlets.Count) proxy configuration cmdlet(s) failed: $($failedCmdlets -join ', '). The error is written to the file of each cmdlet." -ForegroundColor Yellow
         }
 
-        if ($WinVer -ne [Version]"6.2.9200" ) {
-            # appended to the configuration file written by the loop
-            Test-HTTP2Disablement | Out-File "Get-WebApplicationProxyConfiguration.txt" -Append
-            # TLS/SSL diagnostics report (TLS-Diagnostics folder) before the time skew check: the time skew request opens a
-            # TLS session to the AD FS backend, and a resumed session would hide the client certificate request of the CTL check
-            try { [void](Invoke-TlsDiagnosticsReport -Path $TraceDir -IsProxy $true) }
-            catch { Write-Host "The TLS/SSL diagnostics report could not be created: $($_.Exception.Message)" -ForegroundColor Yellow }
-            # time skew compared with the AD FS backend; an unexpected error goes into the file
-            try { Test-WapAdfsTimeSkew | Out-File "Get-WebApplicationProxyAdfsTimeSkew.txt" }
-            catch { "Error: Test-WapAdfsTimeSkew failed.`r`n$($_.Exception.Message)" | Out-File "Get-WebApplicationProxyAdfsTimeSkew.txt" }
-            copy-item -path "$env:windir\ADFS\Config\Microsoft.IdentityServer.ProxyService.exe.config" -Destination $TraceDir
-        }
+        # appended to the configuration file written by the loop
+        Test-HTTP2Disablement | Out-File "Get-WebApplicationProxyConfiguration.txt" -Append
+        # TLS/SSL diagnostics report (TLS-Diagnostics folder) before the time skew check: the time skew request opens a
+        # TLS session to the AD FS backend, and a resumed session would hide the client certificate request of the CTL check
+        try { [void](Invoke-TlsDiagnosticsReport -Path $TraceDir -IsProxy $true) }
+        catch { Write-Host "The TLS/SSL diagnostics report could not be created: $($_.Exception.Message)" -ForegroundColor Yellow }
+        # time skew compared with the AD FS backend; an unexpected error goes into the file
+        try { Test-WapAdfsTimeSkew | Out-File "Get-WebApplicationProxyAdfsTimeSkew.txt" }
+        catch { "Error: Test-WapAdfsTimeSkew failed.`r`n$($_.Exception.Message)" | Out-File "Get-WebApplicationProxyAdfsTimeSkew.txt" }
+        copy-item -path "$env:windir\ADFS\Config\Microsoft.IdentityServer.ProxyService.exe.config" -Destination $TraceDir
     }
     else {
         # The AD FS cmdlets need the running service. All of them except Get-AdfsSyncProperties are primary-only,
@@ -4437,18 +4725,18 @@ Function Get-ADFSConfig {
         $statusText | Out-File "ADFS-ServiceStatus.txt"
 
         # AD FS configuration cmdlets, one file "<Cmdlet>.txt" each.
-        # MinVersion: first Windows version with the cmdlet (6.2.9200 = 2012, 6.3.9600 = 2012 R2, 10.0.14393 = 2016, 10.0.17763 = 2019).
+        # MinVersion: first Windows version with the cmdlet (6.3.9600 = 2012 R2, 10.0.14393 = 2016, 10.0.17763 = 2019).
         # PrimaryOnly: farm configuration, read on the primary node only. These need the running service; with the service
         # not running $isPrimary is $false, so they are skipped. PrimaryOnly = $false runs on every node and regardless of the service.
         $adfsConfigCmdlets = @(
-            @{ Cmdlet = 'Get-AdfsAttributeStore';                       MinVersion = '6.2.9200';   PrimaryOnly = $true  }
-            @{ Cmdlet = 'Get-AdfsCertificate';                          MinVersion = '6.2.9200';   PrimaryOnly = $true  }
-            @{ Cmdlet = 'Get-AdfsClaimDescription';                     MinVersion = '6.2.9200';   PrimaryOnly = $true  }
-            @{ Cmdlet = 'Get-AdfsClaimsProviderTrust';                  MinVersion = '6.2.9200';   PrimaryOnly = $true  }
-            @{ Cmdlet = 'Get-AdfsEndpoint';                             MinVersion = '6.2.9200';   PrimaryOnly = $true  }
-            @{ Cmdlet = 'Get-AdfsProperties';                           MinVersion = '6.2.9200';   PrimaryOnly = $true  }
-            @{ Cmdlet = 'Get-AdfsRelyingPartyTrust';                    MinVersion = '6.2.9200';   PrimaryOnly = $true  }
-            @{ Cmdlet = 'Get-AdfsSslCertificate';                       MinVersion = '6.2.9200';   PrimaryOnly = $false }  # http.sys, no service needed
+            @{ Cmdlet = 'Get-AdfsAttributeStore';                       MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsCertificate';                          MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsClaimDescription';                     MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsClaimsProviderTrust';                  MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsEndpoint';                             MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsProperties';                           MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsRelyingPartyTrust';                    MinVersion = '6.3.9600';   PrimaryOnly = $true  }
+            @{ Cmdlet = 'Get-AdfsSslCertificate';                       MinVersion = '6.3.9600';   PrimaryOnly = $false }  # http.sys, no service needed
             @{ Cmdlet = 'Get-AdfsAdditionalAuthenticationRule';         MinVersion = '6.3.9600';   PrimaryOnly = $true  }
             @{ Cmdlet = 'Get-AdfsAuthenticationProvider';               MinVersion = '6.3.9600';   PrimaryOnly = $true  }
             @{ Cmdlet = 'Get-AdfsAuthenticationProviderWebContent';     MinVersion = '6.3.9600';   PrimaryOnly = $true  }
@@ -4496,23 +4784,19 @@ Function Get-ADFSConfig {
         }
 
         # calls that do not fit the table (other output format or file, script functions)
-        if ($isPrimary -and $WinVer -ge [Version]"6.3.9600") {
-            # WiaSupportedUserAgents exists from ADFS 2012 R2 on; appended to the properties file written by the loop
+        if ($isPrimary) {
+            # appended to the properties file written by the loop
             Test-WiaSupportedUserAgents | format-list * | Out-file "Get-AdfsProperties.txt" -Append
         }
-        if ($isPrimary -and $WinVer -ge [Version]"10.0.14393") {
-            # TLS/SSL diagnostics report (TLS-Diagnostics folder): issuer list (CTL) of all farm nodes compared;
-            # farm nodes from Get-AdfsFarmInformation (AD FS 2016 and later)
-            try { [void](Invoke-TlsDiagnosticsReport -Path $TraceDir -IsPrimary $true -OsVersion $WinVer) }
-            catch { Write-Host "The TLS/SSL diagnostics report could not be created: $($_.Exception.Message)" -ForegroundColor Yellow }
-        }
+        # TLS/SSL diagnostics report (TLS-Diagnostics folder) on every node: TLS registry settings and the three .reg exports;
+        # on the primary node of AD FS 2016 and later also the issuer list (CTL) of all farm nodes (Get-AdfsFarmInformation)
+        try { [void](Invoke-TlsDiagnosticsReport -Path $TraceDir -IsPrimary $isPrimary -OsVersion $WinVer) }
+        catch { Write-Host "The TLS/SSL diagnostics report could not be created: $($_.Exception.Message)" -ForegroundColor Yellow }
         if ($null -ne $syncProperties) { $syncProperties | format-list * | Out-file "Get-AdfsSyncProperties.txt" }
         Get-ServiceAccountDetails | format-list * | Out-file "Get-ServiceAccountDetails.txt"
 
-        if ($WinVer -ge [Version]"6.3.9600") {
-            copy-item -path "$env:windir\ADFS\Microsoft.IdentityServer.ServiceHost.Exe.Config" -Destination $TraceDir
-            Get-DRSConfig -ServiceRunning ($svcState -eq 'Running') -StateText $stateText
-        }
+        copy-item -path "$env:windir\ADFS\Microsoft.IdentityServer.ServiceHost.Exe.Config" -Destination $TraceDir
+        Get-DRSConfig -ServiceRunning ($svcState -eq 'Running') -StateText $stateText
         if ($WinVer -ge [Version]"10.0.14393") {
             Get-ADFSAzureMfaAdapterConfig |format-list | Out-file "Get-ADFSAzureMfaAdapterconfig.txt"
         }
@@ -4765,6 +5049,12 @@ return $htmlTemplate
 # PowerShell ISE is not supported (no [Console]::ReadKey, deprecated host). VS Code and the PowerShell console are supported.
 if ($Host.Name -eq 'Windows PowerShell ISE Host' -or $null -ne $psISE) {
     Write-Host "PowerShell ISE is not supported. Please run this script from an elevated PowerShell console (powershell.exe) or from VS Code." -ForegroundColor Red
+    exit 1
+}
+
+# Windows Server 2012 (AD FS 2012, AD FS proxy 2012) is not supported; lowest version is 2012 R2 (6.3.9600)
+if ($WinVer -lt [Version]"6.3.9600") {
+    Write-Host "Windows Server 2012 and older are not supported. The script supports AD FS and Web Application Proxy on Windows Server 2012 R2 to 2025." -ForegroundColor Red
     exit 1
 }
 
